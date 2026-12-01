@@ -236,10 +236,24 @@ const DRIVER_SCRIPT: &str = r#"
     },
   };
 
+  // Cloudflare-style bot checks show an interstitial and then load the real
+  // page by themselves; wait for that instead of scraping the check.
+  function botCheckPassed() {
+    var end = Date.now() + Math.max(500, cfg.timeout - 1000);
+    return new Promise(function (resolve, reject) {
+      (function poll() {
+        if (!/^(just a moment|checking your browser|attention required)/i.test(document.title)) return resolve();
+        if (Date.now() > end) return reject(new Error('stuck on the site\'s bot check; open the site once in RBz and pass it there, then try again'));
+        setTimeout(poll, 250);
+      })();
+    });
+  }
+
   var ready = cfg.waitUntil === 'domcontentloaded'
     ? event(document, 'DOMContentLoaded', function () { return document.readyState !== 'loading'; })
     : event(window, 'load', function () { return document.readyState === 'complete'; });
   ready
+    .then(botCheckPassed)
     .then(function () { if (cfg.waitUntil === 'networkidle') return idle(500); })
     .then(function () { if (cfg.waitFor) return waitFor(cfg.waitFor, Math.max(500, cfg.timeout - 1000)); })
     .then(function () { if (cfg.waitMs) return sleep(cfg.waitMs); })

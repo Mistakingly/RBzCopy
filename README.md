@@ -62,7 +62,7 @@ curl -X POST http://127.0.0.1:9223/scrape \
 | `timeout_ms` | Give up after this long (default 30000, at most 300000). |
 | `html`, `text` | `true` adds the page's HTML or visible text to the answer. |
 
-The answer has `ok`, `result`, `url` (after redirects), `title`, `elapsed_ms`, and `error` when `ok` is false. At most four pages load at once; more requests wait their turn. Each page is destroyed when its answer is sent, and pages share the browser's WebView2 processes, so the API adds little memory. [`examples/scrape.py`](examples/scrape.py) is a Python example that starts a headless RBz when needed.
+The answer has `ok`, `result`, `url` (after redirects), `title`, `elapsed_ms`, and `error` when `ok` is false. At most four pages load at once; more requests wait their turn. Each page is destroyed when its answer is sent, and pages share the browser's WebView2 processes, so the API adds little memory. Sites behind a Cloudflare-style bot check (dpm.lol shows one to new visitors) are waited on until the check passes by itself. If it never does, open the site once in RBz and pass it there: the API uses the same cookies. [`examples/scrape.py`](examples/scrape.py) is a Python example that starts a headless RBz when needed.
 
 ## Status
 
