@@ -27,15 +27,14 @@ pub fn install_request_filter(view: &WebView) -> windows::core::Result<()> {
         // Prefer the newer API so requests from iframes (where many ads
         // live) are covered too; fall back on older WebView2 runtimes.
         let webview22 = webview.cast::<ICoreWebView2_22>().ok();
-        for context in FILTERED {
-            webview.AddWebResourceRequestedFilter(w!("*"), context)?;
-            if let Some(webview22) = &webview22 {
-                webview22.AddWebResourceRequestedFilterWithRequestSourceKinds(
-                    w!("*"),
-                    context,
-                    COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_ALL,
-                )?;
-            }
+        match &webview22 {
+            Some(webview22) => webview22.AddWebResourceRequestedFilterWithRequestSourceKinds(
+                w!("*"),
+                COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
+                COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_ALL,
+            )?,
+            None => webview
+                .AddWebResourceRequestedFilter(w!("*"), COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL)?,
         }
 
         if std::env::var_os("RBZ_DEBUG").is_some() {
@@ -45,6 +44,7 @@ pub fn install_request_filter(view: &WebView) -> windows::core::Result<()> {
             );
         }
         let handler = WebResourceRequestedEventHandler::create(Box::new(move |sender, args| {
+            crate::blocker::note_request(-2, "handler called");
             let (Some(sender), Some(args)) = (sender, args) else {
                 return Ok(());
             };
@@ -149,7 +149,7 @@ fn filter_request(
         args.ResourceContext(&mut context)?;
         crate::blocker::note_request(context.0, &uri);
         // Never block the page itself, only what it loads.
-        if context == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT || !uri.starts_with("http") {
+        if !FILTERED.contains(&context) || !uri.starts_with("http") {
             return Ok(());
         }
         let Some(blocker) = crate::blocker::get() else {
