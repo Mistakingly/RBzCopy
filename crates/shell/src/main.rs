@@ -1027,7 +1027,7 @@ impl Browser {
             }
             Message::WindowReady(Some(id)) => {
                 self.window = Some(id);
-                let waiting: Vec<_> = self.api_waiting.drain(..).collect();
+                let waiting = std::mem::take(&mut self.api_waiting);
                 let jobs = Task::batch(waiting.into_iter().map(|job| self.open_api_page(job)));
                 if self.headless {
                     return jobs;
