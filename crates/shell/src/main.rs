@@ -705,21 +705,17 @@ impl Browser {
         .map(move |result| Message::WebviewCreated(id, result))
     }
 
-    /// Drops the webviews of the least recently used background tabs.
+    /// Drops the webviews of the least recently used background tabs, so
+    /// at most `MAX_LIVE_TABS` pages stay in memory. Pinned tabs count too,
+    /// and are unloaded only after every other background tab.
     fn unload_old_tabs(&mut self) {
         ENGINES.with_borrow_mut(|engines| {
-            let pinned_live = |engines: &HashMap<TabId, WryEngine>| {
-                self.tabs
-                    .iter()
-                    .filter(|t| t.pinned && engines.contains_key(&t.id))
-                    .count()
-            };
-            while engines.len() - pinned_live(engines) > MAX_LIVE_TABS {
+            while engines.len() > MAX_LIVE_TABS {
                 let oldest = self
                     .tabs
                     .iter()
-                    .filter(|t| t.id != self.active && !t.pinned && engines.contains_key(&t.id))
-                    .min_by_key(|t| t.last_active)
+                    .filter(|t| t.id != self.active && engines.contains_key(&t.id))
+                    .min_by_key(|t| (t.pinned, t.last_active))
                     .map(|t| t.id);
                 match oldest {
                     Some(id) => {

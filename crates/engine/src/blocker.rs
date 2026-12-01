@@ -62,6 +62,14 @@ pub fn get() -> Option<&'static Blocker> {
     BLOCKER.get()
 }
 
+/// Logs a blocked address when `RBZ_DEBUG` is set (used by the CI checks).
+pub fn note_blocked(url: &str) {
+    static DEBUG: OnceLock<bool> = OnceLock::new();
+    if *DEBUG.get_or_init(|| std::env::var_os("RBZ_DEBUG").is_some()) {
+        eprintln!("rbz: blocked {url}");
+    }
+}
+
 /// Loads (or downloads) the filter lists on a background thread.
 pub fn start_loading() {
     std::thread::Builder::new()

@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 jobs:
   check:
@@ -38,6 +39,93 @@ jobs:
         with:
           name: rbz-windows-x64
           path: target/release/rbz.exe
+
+  windows-memory:
+    # Opens several tabs with the release build and prints how many WebView2
+    # processes run and how much memory they use, to keep RAM use in check.
+    needs: windows-exe
+    runs-on: windows-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: rbz-windows-x64
+      - name: Count WebView2 processes
+        shell: pwsh
+        run: |
+          Add-Type -AssemblyName System.Windows.Forms
+          $dir = Join-Path $env:APPDATA "RBz"
+          New-Item -ItemType Directory -Force $dir | Out-Null
+          $tabs = @("https://www.google.com/", "https://en.wikipedia.org/wiki/Rust_(programming_language)",
+                    "https://github.com/rust-lang/rust", "https://www.reddit.com/r/rust/",
+                    "https://news.ycombinator.com/", "https://www.bbc.com/news")
+          $lines = @(); $first = $true
+          foreach ($u in $tabs) { $f = if ($first) { "a" } else { "" }; $first = $false; $lines += "$f`t$u`tTab" }
+          $lines -join "`n" | Out-File -Encoding utf8NoBOM (Join-Path $dir "session.tsv")
+          function Report($label) {
+            $procs = @(Get-Process msedgewebview2 -ErrorAction SilentlyContinue)
+            $ws = ($procs | Measure-Object WorkingSet64 -Sum).Sum / 1MB
+            $priv = ($procs | Measure-Object PrivateMemorySize64 -Sum).Sum / 1MB
+            "$label : $($procs.Count) msedgewebview2 processes, working set $([math]::Round($ws)) MB, private $([math]::Round($priv)) MB"
+          }
+          $p = Start-Process ./rbz.exe -PassThru
+          Start-Sleep 15
+          Report "one tab loaded"
+          $shell = New-Object -ComObject WScript.Shell
+          for ($i = 2; $i -le $tabs.Count; $i++) {
+            $null = $shell.AppActivate($p.Id); Start-Sleep 1
+            [System.Windows.Forms.SendKeys]::SendWait("^$i"); Start-Sleep 8
+          }
+          Start-Sleep 10
+          Report "after opening $($tabs.Count) tabs"
+          Get-Process msedgewebview2 -ErrorAction SilentlyContinue | Sort-Object WorkingSet64 -Descending |
+            Format-Table Id, @{n="WS MB";e={[math]::Round($_.WorkingSet64 / 1MB)}} -AutoSize | Out-String
+          Stop-Process $p -Force
+      - name: Block ads on ad-heavy pages
+        shell: pwsh
+        run: |
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          $filters = Join-Path $env:LOCALAPPDATA "RBz\filters"
+          New-Item -ItemType Directory -Force $filters | Out-Null
+          curl.exe -s -L -o (Join-Path $filters "easylist.txt") https://easylist.to/easylist/easylist.txt
+          curl.exe -s -L -o (Join-Path $filters "easyprivacy.txt") https://easylist.to/easylist/easyprivacy.txt
+          # A local page with the kinds of ad iframes and scripts dpm.lol has.
+          New-Item -ItemType Directory -Force adtest | Out-Null
+          @"
+          <!doctype html><title>Ad test</title><h1>Ad test</h1>
+          <script async src="https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js"></script>
+          <iframe src="https://googleads.g.doubleclick.net/pagead/ads?client=ca-pub-1"></iframe>
+          <iframe src="https://ads.pubmatic.com/AdServer/js/user_sync.html"></iframe>
+          <iframe src="https://eus.rubiconproject.com/usync.html"></iframe>
+          <iframe src="https://example.com/"></iframe>
+          "@ | Out-File -Encoding utf8NoBOM adtest/index.html
+          $server = Start-Process python -ArgumentList "-m", "http.server", "8765", "--directory", "adtest" -PassThru
+          function Visit($url, $name) {
+            "a`t$url`tTest" | Out-File -Encoding utf8NoBOM (Join-Path $env:APPDATA "RBz\session.tsv")
+            Get-Process msedgewebview2 -ErrorAction SilentlyContinue | Stop-Process -Force
+            Start-Sleep 2
+            $env:RBZ_DEBUG = "1"
+            $p = Start-Process ./rbz.exe -PassThru -RedirectStandardError "$name-err.txt" -RedirectStandardOutput "$name-out.txt"
+            Start-Sleep 30
+            $procs = @(Get-Process msedgewebview2 -ErrorAction SilentlyContinue)
+            "== $url : $($procs.Count) msedgewebview2 processes, working set $([math]::Round(($procs | Measure-Object WorkingSet64 -Sum).Sum / 1MB)) MB"
+            $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+            $bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height
+            [System.Drawing.Graphics]::FromImage($bmp).CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
+            Stop-Process $p -Force; Start-Sleep 2
+            $blocked = @(Select-String -Path "$name-err.txt" -Pattern "rbz: blocked " | ForEach-Object { ([uri]($_.Line -replace "^.*blocked ", "")).Host })
+            "blocked $($blocked.Count) requests; by host:"
+            $blocked | Group-Object | Sort-Object Count -Descending | Select-Object -First 30 | ForEach-Object { "  $($_.Count) $($_.Name)" }
+            Select-String -Path "$name-err.txt" -Pattern "ad blocker|webview failed" | ForEach-Object { $_.Line }
+            $small = New-Object System.Drawing.Bitmap $bmp, 800, ([int](800 * $bmp.Height / $bmp.Width))
+            $ms = New-Object System.IO.MemoryStream
+            $small.Save($ms, [System.Drawing.Imaging.ImageFormat]::Png)
+            "SCREENSHOT-$name-BEGIN"
+            [Convert]::ToBase64String($ms.ToArray())
+            "SCREENSHOT-$name-END"
+          }
+          Visit "http://127.0.0.1:8765/" "local"
+          Visit "https://leagueoflegends.fandom.com/wiki/Jinx" "fandom"
+          Stop-Process $server -Force
 
   windows-smoke:
     # Launches the browser on a Windows runner and screenshots it, to catch
