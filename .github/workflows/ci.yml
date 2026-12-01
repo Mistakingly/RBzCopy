@@ -115,7 +115,7 @@ jobs:
             $blocked = @(Select-String -Path "$name-err.txt" -Pattern "rbz: blocked " | ForEach-Object { ([uri]($_.Line -replace "^.*blocked ", "")).Host })
             "blocked $($blocked.Count) requests; by host:"
             $blocked | Group-Object | Sort-Object Count -Descending | Select-Object -First 30 | ForEach-Object { "  $($_.Count) $($_.Name)" }
-            Select-String -Path "$name-err.txt" -Pattern "ad blocker|webview failed" | ForEach-Object { $_.Line }
+            Select-String -Path "$name-err.txt" -Pattern "ad blocker|webview failed|rbz: request" | ForEach-Object { $_.Line }
             $small = New-Object System.Drawing.Bitmap $bmp, 800, ([int](800 * $bmp.Height / $bmp.Width))
             $ms = New-Object System.IO.MemoryStream
             $small.Save($ms, [System.Drawing.Imaging.ImageFormat]::Png)

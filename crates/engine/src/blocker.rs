@@ -70,6 +70,15 @@ pub fn note_blocked(url: &str) {
     }
 }
 
+/// Logs the first requests the blocker sees when `RBZ_DEBUG` is set.
+pub fn note_request(context: i32, url: &str) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static SEEN: AtomicUsize = AtomicUsize::new(0);
+    if std::env::var_os("RBZ_DEBUG").is_some() && SEEN.fetch_add(1, Ordering::Relaxed) < 40 {
+        eprintln!("rbz: request {context} {url}");
+    }
+}
+
 /// Loads (or downloads) the filter lists on a background thread.
 pub fn start_loading() {
     std::thread::Builder::new()

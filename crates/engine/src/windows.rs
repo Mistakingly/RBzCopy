@@ -38,6 +38,12 @@ pub fn install_request_filter(view: &WebView) -> windows::core::Result<()> {
             }
         }
 
+        if std::env::var_os("RBZ_DEBUG").is_some() {
+            eprintln!(
+                "rbz: request filter installed (iframe-aware API: {})",
+                webview22.is_some()
+            );
+        }
         let handler = WebResourceRequestedEventHandler::create(Box::new(move |sender, args| {
             let (Some(sender), Some(args)) = (sender, args) else {
                 return Ok(());
@@ -55,6 +61,7 @@ pub fn install_request_filter(view: &WebView) -> windows::core::Result<()> {
             let mut uri = PWSTR::null();
             request.Uri(&mut uri)?;
             let uri = take_pwstr(uri);
+            crate::blocker::note_request(context.0, &uri);
             if !uri.starts_with("http") {
                 return Ok(());
             }
