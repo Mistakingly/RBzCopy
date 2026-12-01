@@ -43,6 +43,6 @@ Tabs work the Zen way. Pinned tabs sit in a grid of site icons at the top of the
 
 Your open tabs come back when you restart RBz, and the pages you visit are saved to history. Click **History** in the sidebar (or press Ctrl+H) to search it, reopen a page or clear it. Sign-ins, cookies and site data are kept in one profile folder (`%LOCALAPPDATA%\RBz\Profile` on Windows), so they survive restarts and new downloads of the exe.
 
-On Windows, RBz blocks ads and trackers using the EasyList and EasyPrivacy lists. The lists are downloaded once and refreshed weekly. Background tabs are also switched to WebView2's low-memory mode. To keep the number of `msedgewebview2.exe` processes down, tabs on the same site share a process, at most 4 page processes run at once, and iframes from other sites run inside their page's process instead of one each.
+On Windows, RBz blocks ads and trackers using the EasyList and EasyPrivacy lists, including ad iframes (and the iframes inside them), which are stopped before they load. The lists are downloaded once and refreshed weekly. Background tabs are also switched to WebView2's low-memory mode. To keep the number of `msedgewebview2.exe` processes down, tabs on the same site share a process, at most 4 page processes run at once, and iframes from other sites run inside their page's process instead of one each.
 
 Next in the [plan](https://claude.ai/artifact/2Qm1y4MaS89cHiSBUyfDUA): workspaces and restoring your session.

@@ -1,10 +1,14 @@
 //! WebView2-specific features: blocking ad and tracker requests, and telling
 //! WebView2 when a tab is in the background so it can trim its memory.
 
+use std::cell::RefCell;
+use std::rc::Rc;
 use webview2_com::Microsoft::Web::WebView2::Win32::*;
+
 use webview2_com::{
-    CapturePreviewCompletedHandler, TrySuspendCompletedHandler, WebResourceRequestedEventHandler,
-    take_pwstr,
+    CapturePreviewCompletedHandler, FrameChildFrameCreatedEventHandler, FrameCreatedEventHandler,
+    FrameNavigationStartingEventHandler, SourceChangedEventHandler, TrySuspendCompletedHandler,
+    WebResourceRequestedEventHandler, take_pwstr,
 };
 use windows::Win32::Foundation::HGLOBAL;
 use windows::Win32::System::Com::StructuredStorage::CreateStreamOnHGlobal;
@@ -59,6 +63,7 @@ pub fn install_request_filter(view: &WebView) -> windows::core::Result<()> {
             let source = take_pwstr(source);
 
             if blocker.should_block(&uri, &source, request_type(context)) {
+                crate::blocker::note_blocked(&uri);
                 let response =
                     environment.CreateWebResourceResponse(None, 403, w!("Blocked"), w!(""))?;
                 args.SetResponse(&response)?;
@@ -68,7 +73,81 @@ pub fn install_request_filter(view: &WebView) -> windows::core::Result<()> {
         let mut token = 0i64;
         webview.add_WebResourceRequested(&handler, &mut token)?;
     }
+    install_frame_filter(&webview)?;
     Ok(())
+}
+
+/// Stops iframes from loading ad and tracker pages (doubleclick, pubmatic
+/// and the like). Each such iframe would otherwise load a whole page of ad
+/// scripts and, with site isolation, get a WebView2 process of its own.
+fn install_frame_filter(webview: &ICoreWebView2) -> windows::core::Result<()> {
+    let Ok(webview4) = webview.cast::<ICoreWebView2_4>() else {
+        return Ok(()); // runtime too old for frame events
+    };
+    // The page's own address, which decides what counts as third-party.
+    // Kept up to date from the event's sender so the handlers never hold
+    // the webview itself (that would keep it alive after its tab closes).
+    let page = Rc::new(RefCell::new(String::new()));
+    unsafe {
+        let page_url = Rc::clone(&page);
+        let handler = SourceChangedEventHandler::create(Box::new(move |sender, _| {
+            if let Some(sender) = sender {
+                let mut source = PWSTR::null();
+                sender.Source(&mut source)?;
+                *page_url.borrow_mut() = take_pwstr(source);
+            }
+            Ok(())
+        }));
+        let mut token = 0i64;
+        webview.add_SourceChanged(&handler, &mut token)?;
+
+        let handler = FrameCreatedEventHandler::create(Box::new(move |_, args| {
+            if let Some(args) = args {
+                watch_frame(&args.Frame()?, &page);
+            }
+            Ok(())
+        }));
+        webview4.add_FrameCreated(&handler, &mut token)?;
+    }
+    Ok(())
+}
+
+/// Cancels `frame`'s navigations to blocked addresses, and does the same for
+/// the iframes inside it.
+fn watch_frame(frame: &ICoreWebView2Frame, page: &Rc<RefCell<String>>) {
+    unsafe {
+        let mut token = 0i64;
+        if let Ok(frame2) = frame.cast::<ICoreWebView2Frame2>() {
+            let page_url = Rc::clone(page);
+            let handler = FrameNavigationStartingEventHandler::create(Box::new(move |_, args| {
+                let Some(args) = args else { return Ok(()) };
+                let Some(blocker) = crate::blocker::get() else {
+                    return Ok(());
+                };
+                let mut uri = PWSTR::null();
+                args.Uri(&mut uri)?;
+                let uri = take_pwstr(uri);
+                if uri.starts_with("http")
+                    && blocker.should_block(&uri, &page_url.borrow(), "sub_frame")
+                {
+                    crate::blocker::note_blocked(&uri);
+                    args.SetCancel(true)?;
+                }
+                Ok(())
+            }));
+            let _ = frame2.add_NavigationStarting(&handler, &mut token);
+        }
+        if let Ok(frame7) = frame.cast::<ICoreWebView2Frame7>() {
+            let page_url = Rc::clone(page);
+            let handler = FrameChildFrameCreatedEventHandler::create(Box::new(move |_, args| {
+                if let Some(args) = args {
+                    watch_frame(&args.Frame()?, &page_url);
+                }
+                Ok(())
+            }));
+            let _ = frame7.add_FrameCreated(&handler, &mut token);
+        }
+    }
 }
 
 const FILTERED: [COREWEBVIEW2_WEB_RESOURCE_CONTEXT; 10] = [
