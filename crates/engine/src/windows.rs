@@ -28,13 +28,13 @@ pub fn install_request_filter(view: &WebView) -> windows::core::Result<()> {
         // live) are covered too; fall back on older WebView2 runtimes.
         let webview22 = webview.cast::<ICoreWebView2_22>().ok();
         for context in FILTERED {
-            match &webview22 {
-                Some(webview22) => webview22.AddWebResourceRequestedFilterWithRequestSourceKinds(
+            webview.AddWebResourceRequestedFilter(w!("*"), context)?;
+            if let Some(webview22) = &webview22 {
+                webview22.AddWebResourceRequestedFilterWithRequestSourceKinds(
                     w!("*"),
                     context,
                     COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_ALL,
-                )?,
-                None => webview.AddWebResourceRequestedFilter(w!("*"), context)?,
+                )?;
             }
         }
 
@@ -48,34 +48,11 @@ pub fn install_request_filter(view: &WebView) -> windows::core::Result<()> {
             let (Some(sender), Some(args)) = (sender, args) else {
                 return Ok(());
             };
-            let Some(blocker) = crate::blocker::get() else {
-                return Ok(());
-            };
-            let mut context = COREWEBVIEW2_WEB_RESOURCE_CONTEXT_OTHER;
-            args.ResourceContext(&mut context)?;
-            // Never block the page itself, only what it loads.
-            if context == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT {
-                return Ok(());
+            let result = filter_request(&environment, &sender, &args);
+            if let Err(err) = &result {
+                crate::blocker::note_request(-1, &err.to_string());
             }
-            let request = args.Request()?;
-            let mut uri = PWSTR::null();
-            request.Uri(&mut uri)?;
-            let uri = take_pwstr(uri);
-            crate::blocker::note_request(context.0, &uri);
-            if !uri.starts_with("http") {
-                return Ok(());
-            }
-            let mut source = PWSTR::null();
-            sender.Source(&mut source)?;
-            let source = take_pwstr(source);
-
-            if blocker.should_block(&uri, &source, request_type(context)) {
-                crate::blocker::note_blocked(&uri);
-                let response =
-                    environment.CreateWebResourceResponse(None, 403, w!("Blocked"), w!(""))?;
-                args.SetResponse(&response)?;
-            }
-            Ok(())
+            result
         }));
         let mut token = 0i64;
         webview.add_WebResourceRequested(&handler, &mut token)?;
@@ -155,6 +132,40 @@ fn watch_frame(frame: &ICoreWebView2Frame, page: &Rc<RefCell<String>>) {
             let _ = frame7.add_FrameCreated(&handler, &mut token);
         }
     }
+}
+
+/// Answers `args` with an empty 403 when its request is an ad or tracker.
+fn filter_request(
+    environment: &ICoreWebView2Environment,
+    sender: &ICoreWebView2,
+    args: &ICoreWebView2WebResourceRequestedEventArgs,
+) -> windows::core::Result<()> {
+    unsafe {
+        let request = args.Request()?;
+        let mut uri = PWSTR::null();
+        request.Uri(&mut uri)?;
+        let uri = take_pwstr(uri);
+        let mut context = COREWEBVIEW2_WEB_RESOURCE_CONTEXT_OTHER;
+        args.ResourceContext(&mut context)?;
+        crate::blocker::note_request(context.0, &uri);
+        // Never block the page itself, only what it loads.
+        if context == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT || !uri.starts_with("http") {
+            return Ok(());
+        }
+        let Some(blocker) = crate::blocker::get() else {
+            return Ok(());
+        };
+        let mut source = PWSTR::null();
+        sender.Source(&mut source)?;
+        let source = take_pwstr(source);
+        if blocker.should_block(&uri, &source, request_type(context)) {
+            crate::blocker::note_blocked(&uri);
+            let response =
+                environment.CreateWebResourceResponse(None, 403, w!("Blocked"), w!(""))?;
+            args.SetResponse(&response)?;
+        }
+    }
+    Ok(())
 }
 
 const FILTERED: [COREWEBVIEW2_WEB_RESOURCE_CONTEXT; 10] = [
