@@ -1,10 +1,14 @@
 //! WebView2-specific features: blocking ad and tracker requests, and telling
 //! WebView2 when a tab is in the background so it can trim its memory.
 
+use std::cell::RefCell;
+use std::rc::Rc;
 use webview2_com::Microsoft::Web::WebView2::Win32::*;
+
 use webview2_com::{
-    CapturePreviewCompletedHandler, TrySuspendCompletedHandler, WebResourceRequestedEventHandler,
-    take_pwstr,
+    CapturePreviewCompletedHandler, FrameChildFrameCreatedEventHandler, FrameCreatedEventHandler,
+    FrameNavigationStartingEventHandler, SourceChangedEventHandler, TrySuspendCompletedHandler,
+    WebResourceRequestedEventHandler, take_pwstr,
 };
 use windows::Win32::Foundation::HGLOBAL;
 use windows::Win32::System::Com::StructuredStorage::CreateStreamOnHGlobal;
@@ -17,60 +21,143 @@ pub fn install_request_filter(view: &WebView) -> windows::core::Result<()> {
     let webview = view.webview();
     let environment = view.environment();
     unsafe {
-        // Only the kinds of requests ads and trackers use. Pages themselves
-        // and video/audio streams are never blocked, so skipping them saves
-        // a round trip to this thread for every one (smoother video).
-        // Prefer the newer API so requests from iframes (where many ads
-        // live) are covered too; fall back on older WebView2 runtimes.
+        // One filter for every kind of request: WebView2 keeps only one
+        // filter per address pattern, so adding "*" once per kind left just
+        // the last kind and ads were never seen. `filter_request` skips the
+        // kinds it does not block. The newer API also covers requests made
+        // from iframes, where many ads live; older runtimes fall back.
         let webview22 = webview.cast::<ICoreWebView2_22>().ok();
-        for context in FILTERED {
-            match &webview22 {
-                Some(webview22) => webview22.AddWebResourceRequestedFilterWithRequestSourceKinds(
-                    w!("*"),
-                    context,
-                    COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_ALL,
-                )?,
-                None => webview.AddWebResourceRequestedFilter(w!("*"), context)?,
-            }
+        match &webview22 {
+            Some(webview22) => webview22.AddWebResourceRequestedFilterWithRequestSourceKinds(
+                w!("*"),
+                COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
+                COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_ALL,
+            )?,
+            None => webview
+                .AddWebResourceRequestedFilter(w!("*"), COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL)?,
         }
 
         let handler = WebResourceRequestedEventHandler::create(Box::new(move |sender, args| {
             let (Some(sender), Some(args)) = (sender, args) else {
                 return Ok(());
             };
-            let Some(blocker) = crate::blocker::get() else {
-                return Ok(());
-            };
-            let mut context = COREWEBVIEW2_WEB_RESOURCE_CONTEXT_OTHER;
-            args.ResourceContext(&mut context)?;
-            // Never block the page itself, only what it loads.
-            if context == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT {
-                return Ok(());
-            }
-            let request = args.Request()?;
-            let mut uri = PWSTR::null();
-            request.Uri(&mut uri)?;
-            let uri = take_pwstr(uri);
-            if !uri.starts_with("http") {
-                return Ok(());
-            }
-            let mut source = PWSTR::null();
-            sender.Source(&mut source)?;
-            let source = take_pwstr(source);
-
-            if blocker.should_block(&uri, &source, request_type(context)) {
-                let response =
-                    environment.CreateWebResourceResponse(None, 403, w!("Blocked"), w!(""))?;
-                args.SetResponse(&response)?;
-            }
-            Ok(())
+            filter_request(&environment, &sender, &args)
         }));
         let mut token = 0i64;
         webview.add_WebResourceRequested(&handler, &mut token)?;
     }
+    install_frame_filter(&webview)?;
     Ok(())
 }
 
+/// Stops iframes from loading ad and tracker pages (doubleclick, pubmatic
+/// and the like). Each such iframe would otherwise load a whole page of ad
+/// scripts and, with site isolation, get a WebView2 process of its own.
+fn install_frame_filter(webview: &ICoreWebView2) -> windows::core::Result<()> {
+    let Ok(webview4) = webview.cast::<ICoreWebView2_4>() else {
+        return Ok(()); // runtime too old for frame events
+    };
+    // The page's own address, which decides what counts as third-party.
+    // Kept up to date from the event's sender so the handlers never hold
+    // the webview itself (that would keep it alive after its tab closes).
+    let page = Rc::new(RefCell::new(String::new()));
+    unsafe {
+        let page_url = Rc::clone(&page);
+        let handler = SourceChangedEventHandler::create(Box::new(move |sender, _| {
+            if let Some(sender) = sender {
+                let mut source = PWSTR::null();
+                sender.Source(&mut source)?;
+                *page_url.borrow_mut() = take_pwstr(source);
+            }
+            Ok(())
+        }));
+        let mut token = 0i64;
+        webview.add_SourceChanged(&handler, &mut token)?;
+
+        let handler = FrameCreatedEventHandler::create(Box::new(move |_, args| {
+            if let Some(args) = args {
+                watch_frame(&args.Frame()?, &page);
+            }
+            Ok(())
+        }));
+        webview4.add_FrameCreated(&handler, &mut token)?;
+    }
+    Ok(())
+}
+
+/// Cancels `frame`'s navigations to blocked addresses, and does the same for
+/// the iframes inside it.
+fn watch_frame(frame: &ICoreWebView2Frame, page: &Rc<RefCell<String>>) {
+    unsafe {
+        let mut token = 0i64;
+        if let Ok(frame2) = frame.cast::<ICoreWebView2Frame2>() {
+            let page_url = Rc::clone(page);
+            let handler = FrameNavigationStartingEventHandler::create(Box::new(move |_, args| {
+                let Some(args) = args else { return Ok(()) };
+                let Some(blocker) = crate::blocker::get() else {
+                    return Ok(());
+                };
+                let mut uri = PWSTR::null();
+                args.Uri(&mut uri)?;
+                let uri = take_pwstr(uri);
+                if uri.starts_with("http")
+                    && blocker.should_block(&uri, &page_url.borrow(), "sub_frame")
+                {
+                    crate::blocker::note_blocked(&uri);
+                    args.SetCancel(true)?;
+                }
+                Ok(())
+            }));
+            let _ = frame2.add_NavigationStarting(&handler, &mut token);
+        }
+        if let Ok(frame7) = frame.cast::<ICoreWebView2Frame7>() {
+            let page_url = Rc::clone(page);
+            let handler = FrameChildFrameCreatedEventHandler::create(Box::new(move |_, args| {
+                if let Some(args) = args {
+                    watch_frame(&args.Frame()?, &page_url);
+                }
+                Ok(())
+            }));
+            let _ = frame7.add_FrameCreated(&handler, &mut token);
+        }
+    }
+}
+
+/// Answers `args` with an empty 403 when its request is an ad or tracker.
+fn filter_request(
+    environment: &ICoreWebView2Environment,
+    sender: &ICoreWebView2,
+    args: &ICoreWebView2WebResourceRequestedEventArgs,
+) -> windows::core::Result<()> {
+    unsafe {
+        let request = args.Request()?;
+        let mut uri = PWSTR::null();
+        request.Uri(&mut uri)?;
+        let uri = take_pwstr(uri);
+        let mut context = COREWEBVIEW2_WEB_RESOURCE_CONTEXT_OTHER;
+        args.ResourceContext(&mut context)?;
+        // Never block the page itself, only what it loads.
+        if !FILTERED.contains(&context) || !uri.starts_with("http") {
+            return Ok(());
+        }
+        let Some(blocker) = crate::blocker::get() else {
+            return Ok(());
+        };
+        let mut source = PWSTR::null();
+        sender.Source(&mut source)?;
+        let source = take_pwstr(source);
+        if blocker.should_block(&uri, &source, request_type(context)) {
+            crate::blocker::note_blocked(&uri);
+            let response =
+                environment.CreateWebResourceResponse(None, 403, w!("Blocked"), w!(""))?;
+            args.SetResponse(&response)?;
+        }
+    }
+    Ok(())
+}
+
+/// The kinds of requests ads and trackers use. Pages themselves and
+/// video/audio streams are never blocked.
 const FILTERED: [COREWEBVIEW2_WEB_RESOURCE_CONTEXT; 10] = [
     COREWEBVIEW2_WEB_RESOURCE_CONTEXT_SCRIPT,
     COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE,
