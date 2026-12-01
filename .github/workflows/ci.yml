@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 jobs:
   check:
@@ -38,6 +39,47 @@ jobs:
         with:
           name: rbz-windows-x64
           path: target/release/rbz.exe
+
+  windows-memory:
+    # Opens several tabs with the release build and prints how many WebView2
+    # processes run and how much memory they use, to keep RAM use in check.
+    needs: windows-exe
+    runs-on: windows-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: rbz-windows-x64
+      - name: Count WebView2 processes
+        shell: pwsh
+        run: |
+          Add-Type -AssemblyName System.Windows.Forms
+          $dir = Join-Path $env:APPDATA "RBz"
+          New-Item -ItemType Directory -Force $dir | Out-Null
+          $tabs = @("https://www.google.com/", "https://en.wikipedia.org/wiki/Rust_(programming_language)",
+                    "https://github.com/rust-lang/rust", "https://www.reddit.com/r/rust/",
+                    "https://news.ycombinator.com/", "https://www.bbc.com/news")
+          $lines = @(); $first = $true
+          foreach ($u in $tabs) { $f = if ($first) { "a" } else { "" }; $first = $false; $lines += "$f`t$u`tTab" }
+          $lines -join "`n" | Out-File -Encoding utf8NoBOM (Join-Path $dir "session.tsv")
+          function Report($label) {
+            $procs = @(Get-Process msedgewebview2 -ErrorAction SilentlyContinue)
+            $ws = ($procs | Measure-Object WorkingSet64 -Sum).Sum / 1MB
+            $priv = ($procs | Measure-Object PrivateMemorySize64 -Sum).Sum / 1MB
+            "$label : $($procs.Count) msedgewebview2 processes, working set $([math]::Round($ws)) MB, private $([math]::Round($priv)) MB"
+          }
+          $p = Start-Process ./rbz.exe -PassThru
+          Start-Sleep 15
+          Report "one tab loaded"
+          $shell = New-Object -ComObject WScript.Shell
+          for ($i = 2; $i -le $tabs.Count; $i++) {
+            $null = $shell.AppActivate($p.Id); Start-Sleep 1
+            [System.Windows.Forms.SendKeys]::SendWait("^$i"); Start-Sleep 8
+          }
+          Start-Sleep 10
+          Report "after opening $($tabs.Count) tabs"
+          Get-Process msedgewebview2 -ErrorAction SilentlyContinue | Sort-Object WorkingSet64 -Descending |
+            Format-Table Id, @{n="WS MB";e={[math]::Round($_.WorkingSet64 / 1MB)}} -AutoSize | Out-String
+          Stop-Process $p -Force
 
   windows-smoke:
     # Launches the browser on a Windows runner and screenshots it, to catch
