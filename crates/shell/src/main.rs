@@ -7,6 +7,7 @@
 // Release builds on Windows open without a console window.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod api;
 mod bookmarks;
 mod favicon;
 mod history;
@@ -34,7 +35,7 @@ use iced::{
     Background, Border, Color, Element, Event, Length, Size, Subscription, Task, Theme, mouse,
 };
 use raw_window_handle::{HandleError, HasWindowHandle, WindowHandle};
-use rbz_engine::{Bounds, Engine, EngineEvent, WryEngine, normalize_input};
+use rbz_engine::{Bounds, Engine, EngineEvent, HeadlessPage, WryEngine, normalize_input};
 
 const SIDEBAR_WIDTH: f32 = 260.0;
 /// Gap around the page, so it sits on the sidebar background like a card.
@@ -69,6 +70,27 @@ thread_local! {
     // where iced runs both `update` and `window::run` callbacks.
     static ENGINES: RefCell<HashMap<TabId, WryEngine>> = RefCell::new(HashMap::new());
     static TOOLBAR: RefCell<Option<WryEngine>> = const { RefCell::new(None) };
+    // Out-of-sight pages opened through the local API, by job id.
+    static API_PAGES: RefCell<HashMap<u64, ApiPage>> = RefCell::new(HashMap::new());
+}
+
+/// A page working on an API job.
+struct ApiPage {
+    page: HeadlessPage,
+    job: std::sync::Arc<api::Job>,
+    /// Counts tries at running the job's script, to match parse checks.
+    attempt: u32,
+    /// Whether the script is run as a function body rather than an expression.
+    as_body: bool,
+}
+
+/// Whether RBz was started with `--headless`: no window, only the API.
+fn headless_flag() -> bool {
+    std::env::args().any(|a| a == "--headless")
+}
+
+fn api_calls() -> impl Stream<Item = Message> {
+    api::calls().map(Message::Api)
 }
 
 fn with_toolbar(f: impl FnOnce(&WryEngine)) {
@@ -129,6 +151,8 @@ fn main() -> iced::Result {
             // No system title bar: the sidebar has its own window buttons
             // and drag area, like other browsers.
             decorations: false,
+            // A headless RBz only serves the API, out of sight.
+            visible: !headless_flag(),
             icon: window::icon::from_rgba(ICON_RGBA.to_vec(), ICON_SIZE, ICON_SIZE).ok(),
             ..window::Settings::default()
         })
@@ -239,6 +263,10 @@ struct Browser {
     /// What the toolbar was last told to show; None until it has loaded.
     toolbar_state: Option<toolbar::State>,
     hide_sidebar: bool,
+    /// Started with `--headless`: no window, tabs or toolbar, only the API.
+    headless: bool,
+    /// API jobs that arrived before the window was ready.
+    api_waiting: Vec<std::sync::Arc<api::Job>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -336,6 +364,11 @@ enum Message {
     CloseFind,
     Engine(TabId, EngineEvent),
     PumpPlatform,
+    /// Something for the local API (see `api.rs`).
+    Api(api::Call),
+    ApiPageCreated(u64, Result<(), String>),
+    SetApi(bool),
+    CopyApiToken,
 }
 
 impl Browser {
@@ -349,6 +382,12 @@ impl Browser {
         browser.settings = settings::Settings::load();
         browser.bookmarks = bookmarks::Bookmarks::load();
         browser.apply_settings();
+        browser.headless = headless_flag();
+        let api_on =
+            browser.headless || browser.settings.api || std::env::args().any(|a| a == "--api");
+        if api_on {
+            api::set_enabled(true, browser.headless);
+        }
         // Restore the last session: tabs come back unloaded, except the one
         // that was active, which loads once the window is ready.
         let mut active = None;
@@ -760,6 +799,9 @@ impl Browser {
     }
 
     fn save_session(&self) {
+        if self.headless {
+            return; // leave the real browser's session alone
+        }
         let tabs: Vec<session::SavedTab> = self
             .tabs
             .iter()
@@ -861,6 +903,83 @@ impl Browser {
         Task::none()
     }
 
+    /// Handles a message for the local API.
+    fn api_call(&mut self, call: api::Call) -> Task<Message> {
+        match call {
+            api::Call::Open(job) => {
+                if self.window.is_none() {
+                    self.api_waiting.push(job);
+                    return Task::none();
+                }
+                return self.open_api_page(job);
+            }
+            api::Call::Close(id) => {
+                API_PAGES.with_borrow_mut(|pages| pages.remove(&id));
+            }
+            api::Call::Quit => return iced::exit(),
+            api::Call::Page(id, text) => {
+                let message: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
+                match message.get("t").and_then(|t| t.as_str()) {
+                    Some("ready") => run_api_script(id, None),
+                    Some("unparsed") => {
+                        let attempt = message.get("attempt").and_then(|a| a.as_u64());
+                        run_api_script(id, attempt.map(|a| a as u32));
+                    }
+                    Some("done") => {
+                        if let Some(page) = API_PAGES.with_borrow_mut(|pages| pages.remove(&id)) {
+                            let mut answer = message;
+                            if let Some(map) = answer.as_object_mut() {
+                                map.remove("t");
+                            }
+                            page.job.answer(answer);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Task::none()
+    }
+
+    /// Opens an out-of-sight page for an API job.
+    fn open_api_page(&self, job: std::sync::Arc<api::Job>) -> Task<Message> {
+        let Some(window) = self.window else {
+            return Task::none();
+        };
+        let id = job.id;
+        // Far outside the window, but "visible", so the page renders and
+        // runs its timers at full speed while nobody can see it.
+        let bounds = Bounds {
+            x: -20_000.0,
+            y: 0.0,
+            width: 1280.0,
+            height: 900.0,
+        };
+        window::run(window, move |window| {
+            let page = HeadlessPage::new(
+                &Parent(window),
+                &job.request.url,
+                bounds,
+                true,
+                &job.request.driver_script(),
+                move |text| api::send(api::Call::Page(id, text)),
+            )?;
+            API_PAGES.with_borrow_mut(|pages| {
+                pages.insert(
+                    id,
+                    ApiPage {
+                        page,
+                        job,
+                        attempt: 0,
+                        as_body: false,
+                    },
+                )
+            });
+            Ok(())
+        })
+        .map(move |result| Message::ApiPageCreated(id, result))
+    }
+
     fn update(&mut self, message: Message) -> Task<Message> {
         if std::env::var_os("RBZ_DEBUG").is_some()
             && !matches!(
@@ -908,9 +1027,14 @@ impl Browser {
             }
             Message::WindowReady(Some(id)) => {
                 self.window = Some(id);
+                let waiting: Vec<_> = self.api_waiting.drain(..).collect();
+                let jobs = Task::batch(waiting.into_iter().map(|job| self.open_api_page(job)));
+                if self.headless {
+                    return jobs;
+                }
                 let page = self.activate(self.active);
                 // The toolbar is made after the first page, so it is above it.
-                return page.chain(self.create_toolbar());
+                return Task::batch([page.chain(self.create_toolbar()), jobs]);
             }
             Message::ToolbarCreated(Ok(())) => self.place_toolbar(),
             Message::ToolbarCreated(Err(err)) => {
@@ -1333,6 +1457,21 @@ impl Browser {
                 }
             }
             Message::Engine(id, event) => return self.apply(id, event),
+            Message::Api(call) => return self.api_call(call),
+            Message::ApiPageCreated(id, Err(err)) => {
+                eprintln!("rbz: API page failed: {err}");
+                if let Some(page) = API_PAGES.with_borrow_mut(|pages| pages.remove(&id)) {
+                    page.job
+                        .answer(serde_json::json!({"ok": false, "error": err}));
+                }
+            }
+            Message::ApiPageCreated(..) => {}
+            Message::SetApi(on) => {
+                self.settings.api = on;
+                self.save_settings();
+                api::set_enabled(on, false);
+            }
+            Message::CopyApiToken => return iced::clipboard::write(api::token()),
             Message::PumpPlatform => rbz_engine::pump_platform(),
         }
         Task::none()
@@ -2117,6 +2256,13 @@ impl Browser {
                 self.settings.compact_toolbar,
                 Message::SetCompactToolbar
             ),
+            heading("For scripts"),
+            switch(
+                "Local API (127.0.0.1:9223)",
+                self.settings.api,
+                Message::SetApi
+            ),
+            action("Copy API token", Message::CopyApiToken),
             heading("Data"),
             action("Reset zoom on all sites", Message::ResetAllZoom),
             action("Clear history", Message::ClearHistory),
@@ -2253,6 +2399,7 @@ impl Browser {
             frames,
             window::resize_events().map(|(id, size)| Message::Resized(id, size)),
             Subscription::run(engine_events),
+            Subscription::run(api_calls),
             iced::event::listen_with(|event, status, _window| {
                 if std::env::var_os("RBZ_DEBUG").is_some()
                     && matches!(
@@ -2529,6 +2676,42 @@ fn address_style(theme: &Theme, status: text_input::Status) -> text_input::Style
         value: TEXT,
         placeholder: Color::from_rgb(0.5, 0.5, 0.55),
         ..text_input::default(theme, status)
+    }
+}
+
+/// Runs (or re-runs) an API job's script once its page is ready. With
+/// `unparsed`, the try with that number didn't parse: an expression that
+/// failed is tried again as a function body, and a body that failed ends
+/// the job with an error.
+fn run_api_script(id: u64, unparsed: Option<u32>) {
+    let failed = API_PAGES.with_borrow_mut(|pages| {
+        let page = pages.get_mut(&id)?;
+        if let Some(attempt) = unparsed {
+            if attempt != page.attempt {
+                return None; // an older try, already replaced
+            }
+            if page.as_body {
+                return pages.remove(&id);
+            }
+            page.as_body = true;
+        }
+        match &page.job.request.script {
+            Some(script) => {
+                page.attempt += 1;
+                page.page
+                    .run_script(&api::user_script(script, page.attempt, page.as_body));
+                page.page.run_script(&api::probe_script(page.attempt));
+            }
+            None => page.page.run_script(api::NO_SCRIPT),
+        }
+        None
+    });
+    if let Some(page) = failed {
+        page.job.answer(serde_json::json!({
+            "ok": false,
+            "error": "the script has a syntax error",
+            "url": page.page.current_url(),
+        }));
     }
 }
 

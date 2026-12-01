@@ -29,6 +29,41 @@ cargo run --release -p rbz
 
 On a Linux Wayland session, RBz runs through XWayland, because wry can only embed a webview into an X11 window there.
 
+## Scraping API
+
+RBz can open pages out of sight for scripts: it loads the page in a hidden webview (with your RBz profile, so your cookies and sign-ins apply), lets its JavaScript render, runs your JavaScript in it and sends back the result as JSON. It works for any site, including JavaScript-heavy ones like dpm.lol.
+
+**Turn it on** in one of two ways:
+
+- In the browser: Settings › "Local API". It serves while RBz is open.
+- Without a window: `rbz.exe --headless`. Nothing appears on screen; stop it with `POST /shutdown`. If RBz is already serving the API, the second copy quits.
+
+The API listens on `127.0.0.1:9223` only (change it with `--api-port N` or `RBZ_API_PORT`). Every request needs the token in `%APPDATA%\RBz\api-token.txt` (Settings › "Copy API token" copies it), sent as `Authorization: Bearer <token>`. Requests from web pages are refused.
+
+```sh
+curl -X POST http://127.0.0.1:9223/scrape \
+  -H "Authorization: Bearer $TOKEN" \
+  -d '{"url": "https://dpm.lol/", "wait_for": "main", "script": "document.title"}'
+```
+
+```json
+{"ok": true, "result": "…", "url": "https://dpm.lol/", "title": "…", "elapsed_ms": 2140}
+```
+
+`POST /scrape` takes a JSON body (or the same fields as `GET /scrape?url=…&token=…`):
+
+| Field | Meaning |
+| --- | --- |
+| `url` | The page to open (required). |
+| `script` | JavaScript to run once the page is ready. An expression (`document.title`) or a function body (`const rows = …; return rows`). `await` works, and so do `rbz.waitFor(selector, ms)`, `rbz.sleep(ms)` and `rbz.idle()`. The returned value comes back as JSON; elements come back as their HTML. |
+| `wait_until` | `load` (default), `domcontentloaded`, or `networkidle` (no requests for half a second). |
+| `wait_for` | A CSS selector to wait for before running the script. The most reliable way to wait for content a page fetches. |
+| `wait_ms` | Extra milliseconds to wait after that. |
+| `timeout_ms` | Give up after this long (default 30000, at most 300000). |
+| `html`, `text` | `true` adds the page's HTML or visible text to the answer. |
+
+The answer has `ok`, `result`, `url` (after redirects), `title`, `elapsed_ms`, and `error` when `ok` is false. At most four pages load at once; more requests wait their turn. Each page is destroyed when its answer is sent, and pages share the browser's WebView2 processes, so the API adds little memory. [`examples/scrape.py`](examples/scrape.py) is a Python example that starts a headless RBz when needed.
+
 ## Status
 
 RBz now has a Zen-style vertical sidebar with back, forward and reload buttons, an address bar, a **New tab** button and a list of tabs you can switch between or close. Each tab gets its own webview. At most 5 stay loaded, and older background tabs reload when you select them again. Links that try to open a new window open in a new tab. Ctrl+T opens a search bar in the middle of the window, Ctrl+W closes the current tab, Ctrl+L jumps to the address bar and F5 reloads. These shortcuts work even when the page has focus. Ctrl+Tab and Ctrl+Shift+Tab switch tabs, Ctrl+1 to Ctrl+9 jump to a tab, Ctrl+Shift+T reopens the last closed tab, and Ctrl+F finds text on the page.

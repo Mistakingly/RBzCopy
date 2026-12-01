@@ -51,6 +51,8 @@ pub struct Settings {
     pub pause_background_video: bool,
     /// Hide the toolbar until the mouse reaches the top of the window.
     pub compact_toolbar: bool,
+    /// Serve the local API for scripts (see api.rs).
+    pub api: bool,
 }
 
 impl Default for Settings {
@@ -61,6 +63,7 @@ impl Default for Settings {
             block_ads: true,
             pause_background_video: true,
             compact_toolbar: true,
+            api: false,
         }
     }
 }
@@ -88,12 +91,13 @@ impl Settings {
 
 fn serialize(s: &Settings) -> String {
     format!(
-        "search\t{}\nhome\t{}\nblock_ads\t{}\npause_background_video\t{}\ncompact_toolbar\t{}\n",
+        "search\t{}\nhome\t{}\nblock_ads\t{}\npause_background_video\t{}\ncompact_toolbar\t{}\napi\t{}\n",
         s.search.key(),
         s.home.replace(['\t', '\n', '\r'], ""),
         s.block_ads,
         s.pause_background_video,
-        s.compact_toolbar
+        s.compact_toolbar,
+        s.api
     )
 }
 
@@ -114,6 +118,7 @@ fn parse(text: &str) -> Settings {
             "block_ads" => settings.block_ads = value != "false",
             "pause_background_video" => settings.pause_background_video = value != "false",
             "compact_toolbar" => settings.compact_toolbar = value != "false",
+            "api" => settings.api = value == "true",
             _ => {}
         }
     }
@@ -132,6 +137,7 @@ mod tests {
             block_ads: false,
             pause_background_video: false,
             compact_toolbar: false,
+            api: true,
         };
         assert_eq!(parse(&serialize(&settings)), settings);
         assert_eq!(parse("junk\nsearch\tnope\n"), Settings::default());

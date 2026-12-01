@@ -111,7 +111,7 @@ thread_local! {
     // One shared context for every tab: one profile on disk (cookies,
     // logins, cache, site data) and, on Windows, one set of WebView2
     // processes instead of one per tab.
-    static CONTEXT: RefCell<WebContext> = RefCell::new(WebContext::new(profile_dir()));
+    pub(crate) static CONTEXT: RefCell<WebContext> = RefCell::new(WebContext::new(profile_dir()));
 }
 
 /// The browser profile folder, which must not depend on where the exe is,
@@ -212,7 +212,7 @@ const BROWSER_ARGS: &str = concat!(
     " --force_high_performance_gpu",
 );
 
-trait BrowserTuning {
+pub(crate) trait BrowserTuning {
     fn with_browser_tuning(self) -> Self;
 }
 
@@ -280,7 +280,7 @@ impl WryEngine {
     }
 }
 
-fn to_rect(b: Bounds) -> Rect {
+pub(crate) fn to_rect(b: Bounds) -> Rect {
     Rect {
         position: LogicalPosition::new(b.x, b.y).into(),
         size: LogicalSize::new(b.width.max(1.0), b.height.max(1.0)).into(),
