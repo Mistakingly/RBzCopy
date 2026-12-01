@@ -12,6 +12,7 @@ mod bookmarks;
 mod favicon;
 mod history;
 mod icons;
+mod import;
 mod omnibox;
 mod session;
 mod settings;
@@ -246,6 +247,8 @@ struct Browser {
     settings: settings::Settings,
     /// Whether the sidebar shows settings instead of tabs.
     show_settings: bool,
+    /// Settings › Import from another browser, when open.
+    import: Option<import::Panel>,
     /// Briefly true after Copy link, to show a check mark.
     copied: bool,
     bookmarks: bookmarks::Bookmarks,
@@ -369,6 +372,7 @@ enum Message {
     ApiPageCreated(u64, Result<(), String>),
     SetApi(bool),
     CopyApiToken,
+    Import(import::Msg),
 }
 
 impl Browser {
@@ -382,6 +386,8 @@ impl Browser {
         browser.settings = settings::Settings::load();
         browser.bookmarks = bookmarks::Bookmarks::load();
         browser.apply_settings();
+        // Before any webview exists, while the password store is free.
+        import::apply_pending_logins();
         browser.headless = headless_flag();
         let api_on =
             browser.headless || browser.settings.api || std::env::args().any(|a| a == "--api");
@@ -1287,7 +1293,9 @@ impl Browser {
                 self.menu = None;
                 self.show_history = false;
                 self.show_settings = !self.show_settings;
+                self.import = None;
             }
+            Message::Import(msg) => return self.import_update(msg),
             Message::SetSearch(engine) => {
                 self.settings.search = engine;
                 self.save_settings();
@@ -1722,7 +1730,9 @@ impl Browser {
             }
         }
 
-        let list: Element<'_, Message> = if self.show_settings {
+        let list: Element<'_, Message> = if let Some(panel) = &self.import {
+            self.import_view(panel)
+        } else if self.show_settings {
             self.settings_view()
         } else if self.show_history {
             self.history_view()
@@ -2260,6 +2270,10 @@ impl Browser {
             ),
             action("Copy API token", Message::CopyApiToken),
             heading("Data"),
+            action(
+                "Import from another browser",
+                Message::Import(import::Msg::Open)
+            ),
             action("Reset zoom on all sites", Message::ResetAllZoom),
             action("Clear history", Message::ClearHistory),
             text(format!("RBz {}", env!("CARGO_PKG_VERSION")))

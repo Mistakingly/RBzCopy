@@ -121,6 +121,36 @@ impl History {
     }
 }
 
+impl History {
+    /// Adds visits imported from another browser, keeping the newest
+    /// visits overall. Returns how many were added.
+    pub fn import(&mut self, visits: Vec<Entry>) -> usize {
+        let before = self.entries.len();
+        let known: std::collections::HashSet<(u64, String)> = self
+            .entries
+            .iter()
+            .map(|e| (e.time, e.url.clone()))
+            .collect();
+        self.entries.extend(
+            visits
+                .into_iter()
+                .filter(|v| !known.contains(&(v.time, v.url.clone()))),
+        );
+        let added = self.entries.len() - before;
+        self.entries.sort_by_key(|e| e.time);
+        // Times must stay unique: a title update finds its visit by time.
+        for i in 1..self.entries.len() {
+            if self.entries[i].time <= self.entries[i - 1].time {
+                self.entries[i].time = self.entries[i - 1].time + 1;
+            }
+        }
+        let excess = self.entries.len().saturating_sub(MAX_ENTRIES);
+        self.entries.drain(..excess);
+        self.compact();
+        added.min(self.entries.len())
+    }
+}
+
 fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)

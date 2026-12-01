@@ -87,6 +87,25 @@ impl Bookmarks {
     }
 }
 
+impl Bookmarks {
+    /// Adds bookmarks imported from another browser after the existing
+    /// ones, skipping pages already saved. Returns how many were added.
+    pub fn import(&mut self, items: impl IntoIterator<Item = Bookmark>) -> usize {
+        let before = self.items.len();
+        for item in items {
+            let web = item.url.starts_with("http://") || item.url.starts_with("https://");
+            if web && !self.contains(&item.url) {
+                self.items.push(item);
+            }
+        }
+        let added = self.items.len() - before;
+        if added > 0 {
+            self.save();
+        }
+        added
+    }
+}
+
 fn clean(field: &str) -> String {
     field.replace(['\t', '\n', '\r'], " ")
 }

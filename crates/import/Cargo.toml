@@ -1,0 +1,25 @@
+[package]
+name = "rbz-import"
+version.workspace = true
+edition.workspace = true
+description = "Reads history, bookmarks, saved passwords and cookies from other browsers (Chrome, Edge, Opera, Brave, Vivaldi, Firefox, Zen and other Firefox-based browsers)."
+
+[dependencies]
+# Bundled so the exe needs no sqlite3.dll.
+rusqlite = { version = "0.37", features = ["bundled"] }
+serde_json = "1"
+base64 = "0.22"
+getrandom = "0.2"
+# Firefox / Zen saved passwords (NSS key4.db).
+sha1 = "0.10"
+sha2 = "0.10"
+hmac = "0.12"
+pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
+aes = "0.8"
+des = "0.8"
+cbc = "0.1"
+# Chromium saved passwords and cookies.
+aes-gcm = "0.10"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Security_Cryptography"] }

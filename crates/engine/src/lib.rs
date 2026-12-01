@@ -14,7 +14,30 @@ mod wry_backend;
 pub use headless::HeadlessPage;
 pub use url::{normalize_input, set_search_url};
 pub use wry_backend::WryEngine;
-pub use wry_backend::js_string;
+pub use wry_backend::{js_string, webview2_user_data};
+
+/// A cookie to add to the browser's cookie jar (see [`WryEngine::add_cookies`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Cookie {
+    pub name: String,
+    pub value: String,
+    /// The host; with a leading dot it also covers subdomains.
+    pub domain: String,
+    pub path: String,
+    /// Seconds since the Unix epoch; `None` for a session cookie.
+    pub expires: Option<f64>,
+    pub secure: bool,
+    pub http_only: bool,
+    /// `None` leaves it to the browser.
+    pub same_site: Option<SameSite>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SameSite {
+    None,
+    Lax,
+    Strict,
+}
 
 /// Position and size of a webview inside its parent window, in logical pixels.
 #[derive(Debug, Clone, Copy, PartialEq)]
