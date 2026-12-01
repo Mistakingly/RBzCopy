@@ -5,11 +5,13 @@
 //! without touching the UI code.
 
 pub mod blocker;
+mod headless;
 mod url;
 #[cfg(windows)]
 mod windows;
 mod wry_backend;
 
+pub use headless::HeadlessPage;
 pub use url::{normalize_input, set_search_url};
 pub use wry_backend::WryEngine;
 pub use wry_backend::js_string;

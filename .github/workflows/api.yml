@@ -1,0 +1,91 @@
+name: API
+
+# Checks the local scraping API on Windows: starts `rbz.exe --headless`,
+# scrapes a local JavaScript-rendered page and a few real sites, and prints
+# the answers and the WebView2 memory use to the job log.
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  windows-api:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build -p rbz
+      - name: Scrape through the API
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force site | Out-Null
+          @'
+          <!doctype html><html><head><title>Champs</title></head><body><div id=app>loading</div>
+          <script>
+          setTimeout(function () {
+            fetch('data.json').then(r => r.json()).then(d => {
+              document.getElementById('app').innerHTML =
+                d.map(c => '<div class="champ"><b>' + c.name + '</b> <span>' + c.wr + '</span></div>').join('');
+            });
+          }, 800);
+          </script></body></html>
+          '@ | Out-File -Encoding utf8NoBOM site/index.html
+          '[{"name":"Ahri","wr":51.2},{"name":"Lux","wr":49.8}]' | Out-File -Encoding utf8NoBOM site/data.json
+          $web = Start-Process python -ArgumentList "-m","http.server","8765","--directory","site" -PassThru
+
+          $env:RBZ_API_TOKEN = "ci-token-0123456789abcdef"
+          $rbz = Start-Process target/debug/rbz.exe -ArgumentList "--headless" -PassThru `
+            -RedirectStandardOutput rbz-out.txt -RedirectStandardError rbz-err.txt
+          $api = "http://127.0.0.1:9223"
+          for ($i = 0; $i -lt 60; $i++) {
+            try { Invoke-RestMethod "$api/health" | Out-Null; break } catch { Start-Sleep -Milliseconds 500 }
+          }
+          $headers = @{ Authorization = "Bearer $env:RBZ_API_TOKEN" }
+          function Scrape($body) {
+            $json = $body | ConvertTo-Json -Compress
+            try {
+              $r = Invoke-RestMethod -Method Post "$api/scrape" -Headers $headers -Body $json -ContentType "application/json" -TimeoutSec 90
+            } catch { $r = $_.ErrorDetails.Message }
+            $out = $r | ConvertTo-Json -Depth 6 -Compress
+            if ($out.Length -gt 1500) { $out = $out.Substring(0, 1500) + "..." }
+            Write-Host "$($body.url) -> $out"
+            $r
+          }
+
+          $failed = $false
+          $r = Scrape @{ url = "http://127.0.0.1:8765/"; wait_for = ".champ"; script = "[...document.querySelectorAll('.champ b')].map(b => b.textContent)" }
+          if (($r.result -join ",") -ne "Ahri,Lux") { "FAIL: local page"; $failed = $true }
+          $r = Scrape @{ url = "http://127.0.0.1:8765/"; script = "const n = 1 + 1;`nreturn n" }
+          if ($r.result -ne 2) { "FAIL: function body"; $failed = $true }
+          $r = Scrape @{ url = "http://127.0.0.1:8765/"; script = "nope(" }
+          if ($r.ok -or $r.error -notmatch "syntax") { "FAIL: syntax error"; $failed = $true }
+          try { Invoke-RestMethod -Method Post "$api/scrape" -Body '{"url":"http://127.0.0.1:8765/"}' | Out-Null; "FAIL: no token accepted"; $failed = $true } catch { "no token -> $($_.Exception.Response.StatusCode)" }
+
+          # Real sites, for the log (they may change or show bot checks).
+          Scrape @{ url = "https://example.com/"; script = "document.querySelector('h1').textContent" } | Out-Null
+          Scrape @{ url = "https://www.leagueoflegends.com/en-us/champions/"; wait_until = "networkidle"; script = "[...new Set([...document.querySelectorAll('a[href*=`"/champions/`"]')].map(a => a.innerText.trim()).filter(Boolean))].slice(0, 10)" } | Out-Null
+          Scrape @{ url = "https://dpm.lol/"; wait_ms = 3000; text = $true; script = "document.title" } | Out-Null
+
+          # Parallel requests, then memory once they are done.
+          $jobs = 1..6 | ForEach-Object {
+            Start-Job -ScriptBlock {
+              param($api, $token)
+              $body = '{"url":"http://127.0.0.1:8765/","wait_for":".champ","script":"document.querySelectorAll(\".champ\").length"}'
+              (Invoke-RestMethod -Method Post "$api/scrape" -Headers @{ Authorization = "Bearer $token" } -Body $body -ContentType "application/json").result
+            } -ArgumentList $api, $env:RBZ_API_TOKEN
+          }
+          $results = $jobs | Wait-Job | Receive-Job
+          "parallel results: $($results -join ',')"
+          if (($results | Where-Object { $_ -eq 2 }).Count -ne 6) { "FAIL: parallel"; $failed = $true }
+          Start-Sleep 3
+          $wv = Get-Process msedgewebview2 -ErrorAction SilentlyContinue
+          "WebView2 processes after the jobs: $($wv.Count), private memory $([math]::Round(($wv | Measure-Object PrivateMemorySize64 -Sum).Sum / 1MB)) MB"
+
+          Invoke-RestMethod -Method Post "$api/shutdown" -Headers $headers | Out-Null
+          Start-Sleep 3
+          "rbz exited after /shutdown: $($rbz.HasExited)"
+          if (-not $rbz.HasExited) { "FAIL: shutdown"; $failed = $true; Stop-Process $rbz -Force }
+          Stop-Process $web -Force
+          "--- rbz stderr"; Get-Content rbz-err.txt -Tail 30
+          if ($failed) { exit 1 }
