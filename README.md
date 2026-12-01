@@ -33,6 +33,8 @@ On a Linux Wayland session, RBz runs through XWayland, because wry can only embe
 
 RBz can open pages out of sight for scripts: it loads the page in a hidden webview (with your RBz profile, so your cookies and sign-ins apply), lets its JavaScript render, runs your JavaScript in it and sends back the result as JSON. It works for any site, including JavaScript-heavy ones like dpm.lol.
 
+**The full guide, with examples, is in [docs/API.md](docs/API.md).**
+
 **Turn it on** in one of two ways:
 
 - In the browser: Settings › "Local API". It serves while RBz is open.
