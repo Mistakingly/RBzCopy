@@ -21,11 +21,11 @@ pub fn install_request_filter(view: &WebView) -> windows::core::Result<()> {
     let webview = view.webview();
     let environment = view.environment();
     unsafe {
-        // Only the kinds of requests ads and trackers use. Pages themselves
-        // and video/audio streams are never blocked, so skipping them saves
-        // a round trip to this thread for every one (smoother video).
-        // Prefer the newer API so requests from iframes (where many ads
-        // live) are covered too; fall back on older WebView2 runtimes.
+        // One filter for every kind of request: WebView2 keeps only one
+        // filter per address pattern, so adding "*" once per kind left just
+        // the last kind and ads were never seen. `filter_request` skips the
+        // kinds it does not block. The newer API also covers requests made
+        // from iframes, where many ads live; older runtimes fall back.
         let webview22 = webview.cast::<ICoreWebView2_22>().ok();
         match &webview22 {
             Some(webview22) => webview22.AddWebResourceRequestedFilterWithRequestSourceKinds(
@@ -37,22 +37,11 @@ pub fn install_request_filter(view: &WebView) -> windows::core::Result<()> {
                 .AddWebResourceRequestedFilter(w!("*"), COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL)?,
         }
 
-        if std::env::var_os("RBZ_DEBUG").is_some() {
-            eprintln!(
-                "rbz: request filter installed (iframe-aware API: {})",
-                webview22.is_some()
-            );
-        }
         let handler = WebResourceRequestedEventHandler::create(Box::new(move |sender, args| {
-            crate::blocker::note_request(-2, "handler called");
             let (Some(sender), Some(args)) = (sender, args) else {
                 return Ok(());
             };
-            let result = filter_request(&environment, &sender, &args);
-            if let Err(err) = &result {
-                crate::blocker::note_request(-1, &err.to_string());
-            }
-            result
+            filter_request(&environment, &sender, &args)
         }));
         let mut token = 0i64;
         webview.add_WebResourceRequested(&handler, &mut token)?;
@@ -147,7 +136,6 @@ fn filter_request(
         let uri = take_pwstr(uri);
         let mut context = COREWEBVIEW2_WEB_RESOURCE_CONTEXT_OTHER;
         args.ResourceContext(&mut context)?;
-        crate::blocker::note_request(context.0, &uri);
         // Never block the page itself, only what it loads.
         if !FILTERED.contains(&context) || !uri.starts_with("http") {
             return Ok(());
@@ -168,6 +156,8 @@ fn filter_request(
     Ok(())
 }
 
+/// The kinds of requests ads and trackers use. Pages themselves and
+/// video/audio streams are never blocked.
 const FILTERED: [COREWEBVIEW2_WEB_RESOURCE_CONTEXT; 10] = [
     COREWEBVIEW2_WEB_RESOURCE_CONTEXT_SCRIPT,
     COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE,
