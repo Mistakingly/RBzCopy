@@ -206,7 +206,16 @@ const BROWSER_ARGS: &str = concat!(
     // wry's defaults: no mini menu, no SmartScreen lookups.
     "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,",
     // Don't keep whole previous pages alive in memory for the Back button.
-    "BackForwardCache",
+    "BackForwardCache,",
+    // Fewer processes and less memory: iframes from other sites (ads,
+    // embeds, sign-in widgets) run inside the page's own process instead of
+    // one process each, and no spare process is started ahead of time.
+    "IsolateOrigins,site-per-process,SpareRendererForSitePerProcess",
+    " --disable-site-isolation-trials",
+    // Tabs on the same site share one process, and at most a few page
+    // processes run at once; more tabs share them.
+    " --process-per-site",
+    " --renderer-process-limit=4",
     // Render on the fast graphics card on PCs that have two, for smooth
     // scrolling and video.
     " --force_high_performance_gpu",
