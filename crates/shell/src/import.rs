@@ -23,6 +23,9 @@ const WARN: iced::Color = iced::Color::from_rgb(0.9, 0.65, 0.3);
 #[cfg_attr(not(windows), allow(dead_code))]
 const PENDING_LOGINS: &str = "pending-logins.bin";
 
+/// This build can import from other browsers.
+pub const AVAILABLE: bool = true;
+
 #[derive(Debug, Clone)]
 pub enum Msg {
     Open,

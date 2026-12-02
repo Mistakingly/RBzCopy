@@ -90,6 +90,7 @@ impl Bookmarks {
 impl Bookmarks {
     /// Adds bookmarks imported from another browser after the existing
     /// ones, skipping pages already saved. Returns how many were added.
+    #[cfg_attr(not(feature = "importer"), allow(dead_code))]
     pub fn import(&mut self, items: impl IntoIterator<Item = Bookmark>) -> usize {
         let before = self.items.len();
         for item in items {

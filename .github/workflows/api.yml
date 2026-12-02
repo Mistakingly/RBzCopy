@@ -122,13 +122,25 @@ jobs:
           Check ($r.code -eq "no_page" -and $r.http -eq 404) "no_page"
 
           # Both page places taken (k, plus a slow one): the next request is busy.
-          $slow = Start-Job -ScriptBlock { param($api, $t) Invoke-RestMethod -Method Post "$api/scrape" -Headers @{ Authorization = "Bearer $t" } -Body '{"url":"http://127.0.0.1:8765/","script":"await rbz.sleep(15000); return 1","request_id":"slow-1"}' -ContentType "application/json" } -ArgumentList $api, $env:RBZ_API_TOKEN
+          $slow = Start-Job -ScriptBlock { param($api, $t) Invoke-RestMethod -Method Post "$api/scrape" -Headers @{ Authorization = "Bearer $t" } -Body '{"url":"http://127.0.0.1:8765/","script":"await rbz.sleep(25000); return 1","request_id":"slow-1"}' -ContentType "application/json" } -ArgumentList $api, $env:RBZ_API_TOKEN
           Start-Sleep 5
           $r = Scrape @{ url = $local; timeout_ms = 1500 }
           Check ($r.code -eq "busy" -and $r.http -eq 503) "busy"
+          # A request queued behind the full pages can be canceled too.
+          $queued = Start-Job -ScriptBlock { param($api, $t) (Invoke-WebRequest -Method Post "$api/scrape" -Headers @{ Authorization = "Bearer $t" } -Body '{"url":"http://127.0.0.1:8765/","request_id":"queued-1","timeout_ms":60000}' -ContentType "application/json" -SkipHttpErrorCheck).Content } -ArgumentList $api, $env:RBZ_API_TOKEN
+          Start-Sleep 3
+          $r = Call "/cancel" @{ request_id = "queued-1" }
+          Check ($r.canceled) "cancel a queued request"
+          $q = $queued | Wait-Job -Timeout 10 | Receive-Job
+          "queued request after cancel: $q"
+          Check ("$q" -match '"code":"canceled"') "queued request ends as canceled"
           $r = Call "/cancel" @{ request_id = "slow-1" }
           Check ($r.canceled) "cancel"
           $slow | Wait-Job -Timeout 30 | Out-Null
+          # A kept page that reloads mid-script fails as navigation.
+          $r = Scrape @{ page = "k"; script = "setTimeout(() => location.reload(), 100); await rbz.sleep(3000); return 1" }
+          Check ($r.code -eq "navigation") "navigation mid-script"
+          $r = Scrape @{ url = $local; keep = "k"; keep_ms = 60000 }
           $r = Call "/close" @{ page = "k" }
           Check ($r.closed) "close"
           $r = Scrape @{ page = "k"; script = "1" }

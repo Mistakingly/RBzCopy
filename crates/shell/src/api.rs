@@ -791,9 +791,17 @@ fn http_status(answer: &Value) -> u16 {
 fn run(request: Request) -> (u16, Value) {
     let started = Instant::now();
     let deadline = started + Duration::from_millis(request.timeout_ms);
+    // Listed for /cancel from the start, so a request still waiting for a
+    // page can be canceled too.
+    let Some(tracked) = Tracked::new(request.request_id.clone()) else {
+        return (
+            400,
+            error("bad_request", "that request_id is already running"),
+        );
+    };
     let mut value = match request.page.clone() {
-        Some(name) => run_in_kept(&name, request, deadline),
-        None => run_in_new(request, deadline),
+        Some(name) => run_in_kept(&name, request, deadline, &tracked.0),
+        None => run_in_new(request, deadline, &tracked.0),
     };
     if let Some(map) = value.as_object_mut() {
         map.insert(
@@ -811,15 +819,28 @@ fn busy() -> Value {
     )
 }
 
+fn canceled() -> Value {
+    error("canceled", "the request was canceled")
+}
+
+/// The error for a wait that didn't get its place.
+fn not_placed(waited: Waited) -> Value {
+    match waited {
+        Waited::Timeout => busy(),
+        Waited::Canceled => canceled(),
+    }
+}
+
 fn timed_out(timeout_ms: u64) -> Value {
     error("timeout", format!("timed out after {timeout_ms} ms"))
 }
 
 /// Opens a page for `request`, and keeps it if asked.
-fn run_in_new(request: Request, deadline: Instant) -> Value {
+fn run_in_new(request: Request, deadline: Instant, pending: &Pending) -> Value {
     let total_ms = request.timeout_ms;
-    let Some(slot) = slots().acquire(deadline) else {
-        return busy();
+    let slot = match slots().acquire(deadline, &|| pending.is_canceled()) {
+        Ok(slot) => slot,
+        Err(waited) => return not_placed(waited),
     };
     let page = NEXT_ID.fetch_add(1, Ordering::SeqCst);
     let keep = request.keep.clone();
@@ -829,9 +850,9 @@ fn run_in_new(request: Request, deadline: Instant) -> Value {
         .as_millis()
         .max(1) as u64;
     let (job, rx) = new_job(page, request, timeout_ms);
-    let Some(_tracked) = Tracked::new(&job) else {
-        return error("bad_request", "that request_id is already running");
-    };
+    if !pending.start(&job) {
+        return canceled();
+    }
     send(Call::Open(job));
     let mut value = wait(&rx, deadline, total_ms);
     // The engine swaps an address it refuses to load (such as a blocked
@@ -871,7 +892,7 @@ fn run_in_new(request: Request, deadline: Instant) -> Value {
 }
 
 /// Runs `request`'s script in the kept page `name`, one request at a time.
-fn run_in_kept(name: &str, request: Request, deadline: Instant) -> Value {
+fn run_in_kept(name: &str, request: Request, deadline: Instant, pending: &Pending) -> Value {
     let total_ms = request.timeout_ms;
     let no_page = || {
         error(
@@ -898,9 +919,12 @@ fn run_in_kept(name: &str, request: Request, deadline: Instant) -> Value {
             }
         }
     };
-    let Some(_turn) = turn.acquire(deadline) else {
-        done_waiting(false);
-        return busy();
+    let _turn = match turn.acquire(deadline, &|| pending.is_canceled()) {
+        Ok(turn) => turn,
+        Err(waited) => {
+            done_waiting(false);
+            return not_placed(waited);
+        }
     };
     {
         let mut pages = lock(kept());
@@ -918,10 +942,11 @@ fn run_in_kept(name: &str, request: Request, deadline: Instant) -> Value {
         .as_millis()
         .max(1) as u64;
     let (job, rx) = new_job(page, request, timeout_ms);
-    let Some(_tracked) = Tracked::new(&job) else {
-        done_waiting(false);
-        return error("bad_request", "that request_id is already running");
-    };
+    if !pending.start(&job) {
+        // Canceled just now, before the script started: the page is fine.
+        done_waiting(true);
+        return canceled();
+    }
     send(Call::Run(job));
     let value = wait(&rx, deadline, total_ms);
     done_waiting(true);
@@ -1028,44 +1053,86 @@ fn close_idle_pages() {
     }
 }
 
+/// A request that can be canceled: waiting for a page, then running.
+#[derive(Default)]
+struct Pending {
+    canceled: AtomicBool,
+    /// The job, once it has a page.
+    job: Mutex<Option<Arc<Job>>>,
+}
+
+impl Pending {
+    fn is_canceled(&self) -> bool {
+        self.canceled.load(Ordering::SeqCst)
+    }
+
+    /// Notes that `job` starts now; false if the request was canceled first.
+    fn start(&self, job: &Arc<Job>) -> bool {
+        let mut slot = lock(&self.job);
+        if self.is_canceled() {
+            return false;
+        }
+        *slot = Some(Arc::clone(job));
+        true
+    }
+
+    fn cancel(&self) {
+        let job = {
+            let slot = lock(&self.job);
+            self.canceled.store(true, Ordering::SeqCst);
+            slot.clone()
+        };
+        if let Some(job) = job {
+            job.answer(canceled());
+        }
+        // Wake requests waiting for a page so they see it.
+        slots().freed.notify_all();
+        for kept in lock(kept()).values() {
+            kept.turn.freed.notify_all();
+        }
+    }
+}
+
 /// Requests in flight by their `request_id`, for `POST /cancel`.
-fn running() -> &'static Mutex<HashMap<String, Arc<Job>>> {
-    static RUNNING: OnceLock<Mutex<HashMap<String, Arc<Job>>>> = OnceLock::new();
+fn running() -> &'static Mutex<HashMap<String, Arc<Pending>>> {
+    static RUNNING: OnceLock<Mutex<HashMap<String, Arc<Pending>>>> = OnceLock::new();
     RUNNING.get_or_init(Default::default)
 }
 
-/// Lists a job under its request id while it runs.
-struct Tracked(Option<String>);
+/// Lists a request under its id (if it has one) while it waits and runs.
+struct Tracked(Arc<Pending>, Option<String>);
 
 impl Tracked {
     /// `None` when another running request has the same id.
-    fn new(job: &Arc<Job>) -> Option<Self> {
-        let Some(id) = job.request.request_id.clone() else {
-            return Some(Tracked(None));
+    fn new(id: Option<String>) -> Option<Self> {
+        let pending = Arc::new(Pending::default());
+        let Some(id) = id else {
+            return Some(Tracked(pending, None));
         };
         let mut running = lock(running());
         if running.contains_key(&id) {
             return None;
         }
-        running.insert(id.clone(), Arc::clone(job));
-        Some(Tracked(Some(id)))
+        running.insert(id.clone(), Arc::clone(&pending));
+        Some(Tracked(pending, Some(id)))
     }
 }
 
 impl Drop for Tracked {
     fn drop(&mut self) {
-        if let Some(id) = &self.0 {
+        if let Some(id) = &self.1 {
             lock(running()).remove(id);
         }
     }
 }
 
-/// Ends the request with this id now; its page is closed.
+/// Ends the request with this id now, whether it is still waiting for a
+/// page or running; its page is closed.
 fn cancel(id: &str) -> bool {
-    let job = lock(running()).get(id).cloned();
-    match job {
-        Some(job) => {
-            job.answer(error("canceled", "the request was canceled"));
+    let pending = lock(running()).get(id).cloned();
+    match pending {
+        Some(pending) => {
+            pending.cancel();
             true
         }
         None => false,
@@ -1082,6 +1149,13 @@ struct Semaphore {
     max: usize,
 }
 
+/// Why a wait for a place ended without one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Waited {
+    Timeout,
+    Canceled,
+}
+
 /// One taken place; given back when dropped.
 struct Permit(Arc<Semaphore>);
 
@@ -1094,22 +1168,34 @@ impl Semaphore {
         }
     }
 
-    /// Takes a place, waiting until `deadline` at most.
-    fn acquire(self: &Arc<Self>, deadline: Instant) -> Option<Permit> {
+    /// Takes a place, waiting until `deadline` at most, or until
+    /// `canceled` says to stop.
+    fn acquire(
+        self: &Arc<Self>,
+        deadline: Instant,
+        canceled: &dyn Fn() -> bool,
+    ) -> Result<Permit, Waited> {
         let mut used = lock(&self.used);
-        while *used >= self.max {
+        loop {
+            if canceled() {
+                return Err(Waited::Canceled);
+            }
+            if *used < self.max {
+                break;
+            }
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
-                return None;
+                return Err(Waited::Timeout);
             }
+            // Wake now and then too, in case a cancel's wake-up was missed.
             used = self
                 .freed
-                .wait_timeout(used, left)
+                .wait_timeout(used, left.min(Duration::from_millis(200)))
                 .unwrap_or_else(|e| e.into_inner())
                 .0;
         }
         *used += 1;
-        Some(Permit(Arc::clone(self)))
+        Ok(Permit(Arc::clone(self)))
     }
 }
 
@@ -1254,12 +1340,42 @@ mod tests {
     fn slots_wait_until_the_deadline() {
         let slots = Arc::new(Semaphore::new(1));
         let soon = || Instant::now() + Duration::from_millis(50);
-        let first = slots.acquire(soon()).expect("a free slot");
+        let never = || false;
+        let first = slots.acquire(soon(), &never).expect("a free slot");
         let started = Instant::now();
-        assert!(slots.acquire(soon()).is_none(), "full until the deadline");
+        assert_eq!(
+            slots.acquire(soon(), &never).err(),
+            Some(Waited::Timeout),
+            "full until the deadline"
+        );
         assert!(started.elapsed() >= Duration::from_millis(40));
         drop(first);
-        assert!(slots.acquire(soon()).is_some());
+        assert!(slots.acquire(soon(), &never).is_ok());
+    }
+
+    #[test]
+    fn canceling_stops_a_queued_request() {
+        let slots = Arc::new(Semaphore::new(1));
+        let _held = slots.acquire(Instant::now(), &|| false).unwrap();
+        let pending = Arc::new(Pending::default());
+        let waiter = {
+            let (slots, pending) = (Arc::clone(&slots), Arc::clone(&pending));
+            std::thread::spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                slots.acquire(deadline, &|| pending.is_canceled()).err()
+            })
+        };
+        std::thread::sleep(Duration::from_millis(50));
+        let started = Instant::now();
+        pending.cancel();
+        assert_eq!(waiter.join().unwrap(), Some(Waited::Canceled));
+        assert!(started.elapsed() < Duration::from_secs(1));
+        let (job, _rx) = new_job(
+            1,
+            Request::from_json(&json!({"url": "https://a.b"})).unwrap(),
+            1000,
+        );
+        assert!(!pending.start(&job), "a canceled request doesn't start");
     }
 
     #[test]

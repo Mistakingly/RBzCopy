@@ -5,7 +5,10 @@ edition.workspace = true
 
 [dependencies]
 rbz-engine = { path = "../engine" }
-rbz-import = { path = "../import" }
+# Importing from other browsers (Settings › Import). Build without it, for
+# a smaller rbz.exe that never touches other browsers' passwords and
+# cookies: `cargo build --release -p rbz --no-default-features`.
+rbz-import = { path = "../import", optional = true }
 # Software rendering (tiny-skia) instead of wgpu: a GPU swapchain covers the
 # native webview child window on many Windows GPUs, and the toolbar is cheap to
 # draw on the CPU, which also saves the memory of a GPU context.
@@ -17,9 +20,13 @@ serde_json = "1"
 
 [target.'cfg(windows)'.dependencies]
 # The file picker for importing a password CSV file.
-rfd = { version = "0.15", default-features = false }
+rfd = { version = "0.15", default-features = false, optional = true }
 # Waiting for the parent process (--parent-pid).
 windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Threading"] }
+
+[features]
+default = ["importer"]
+importer = ["dep:rbz-import", "dep:rfd"]
 
 [build-dependencies]
 winresource = "0.1"

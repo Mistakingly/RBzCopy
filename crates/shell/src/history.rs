@@ -124,6 +124,7 @@ impl History {
 impl History {
     /// Adds visits imported from another browser, keeping the newest
     /// visits overall. Returns how many were added.
+    #[cfg_attr(not(feature = "importer"), allow(dead_code))]
     pub fn import(&mut self, visits: Vec<Entry>) -> usize {
         let before = self.entries.len();
         let known: std::collections::HashSet<(u64, String)> = self

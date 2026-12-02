@@ -1,11 +1,14 @@
 name: Release
 
-# Publishes a versioned Windows build when a tag like v0.2.0 is pushed:
-# rbz.exe, a zip of it, and SHA-256 checksums, so programs that bundle RBz
-# can pin a version. Nothing runs until someone pushes a tag.
+# Publishes a versioned Windows build when a tag like v0.2.0 is pushed, or
+# a release is published on GitHub (Releases > Draft a new release, with a
+# new tag like v0.2.0): rbz.exe, a zip of it, and SHA-256 checksums, so
+# programs that bundle RBz can pin a version.
 on:
   push:
     tags: ["v*"]
+  release:
+    types: [published]
 
 permissions:
   contents: write
@@ -15,29 +18,55 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.release.tag_name || github.ref }}
       - uses: dtolnay/rust-toolchain@stable
+      - name: Tag name
+        shell: pwsh
+        run: |
+          $tag = if ($env:RELEASE_TAG) { $env:RELEASE_TAG } else { $env:GITHUB_REF_NAME }
+          "TAG=$tag" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
       - name: Check the tag matches the version
         shell: pwsh
         run: |
           $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
-          if ("v$version" -ne $env:GITHUB_REF_NAME) {
-            "Tag $env:GITHUB_REF_NAME does not match the version in Cargo.toml ($version)"; exit 1
+          if ("v$version" -ne $env:TAG) {
+            "Tag $env:TAG does not match the version in Cargo.toml ($version)"; exit 1
           }
+      - name: Build without the importer (for programs that ship RBz for its API)
+        shell: pwsh
+        run: |
+          cargo build --release -p rbz --no-default-features
+          New-Item -ItemType Directory dist, api | Out-Null
+          Copy-Item target/release/rbz.exe api/rbz.exe
       - run: cargo build --release -p rbz
       - name: Package
         shell: pwsh
         run: |
-          New-Item -ItemType Directory dist | Out-Null
-          $name = "rbz-$env:GITHUB_REF_NAME-windows-x64"
+          $name = "rbz-$env:TAG-windows-x64"
           Copy-Item target/release/rbz.exe "dist/$name.exe"
           Compress-Archive -Path target/release/rbz.exe -DestinationPath "dist/$name.zip"
-          Get-ChildItem dist | ForEach-Object {
+          Copy-Item api/rbz.exe "dist/$name-api.exe"
+          Compress-Archive -Path api/rbz.exe -DestinationPath "dist/$name-api.zip"
+          # Hash first, then write: piping straight into a file in dist
+          # makes Get-FileHash read the checksum file while it is written.
+          $sums = Get-ChildItem dist -File | ForEach-Object {
             "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower())  $($_.Name)"
-          } | Out-File -Encoding ascii dist/SHA256SUMS.txt
+          }
+          $sums | Out-File -Encoding ascii dist/SHA256SUMS.txt
           Get-Content dist/SHA256SUMS.txt
       - name: Publish
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create $env:GITHUB_REF_NAME (Get-ChildItem dist).FullName --title "RBz $env:GITHUB_REF_NAME" --generate-notes
+          $files = (Get-ChildItem dist).FullName
+          # A release made on GitHub already exists: add the files to it.
+          gh release view $env:TAG --repo $env:GITHUB_REPOSITORY *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $env:TAG $files --clobber --repo $env:GITHUB_REPOSITORY
+          } else {
+            gh release create $env:TAG $files --title "RBz $env:TAG" --generate-notes --repo $env:GITHUB_REPOSITORY
+          }

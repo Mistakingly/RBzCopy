@@ -40,6 +40,24 @@ jobs:
           name: rbz-windows-x64
           path: target/release/rbz.exe
 
+  windows-exe-api:
+    # The same exe without the importer for other browsers, for programs
+    # that ship RBz only for its API.
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy -p rbz --no-default-features -- -D warnings
+      - run: cargo build --release -p rbz --no-default-features
+      - name: Size
+        shell: pwsh
+        run: "\"rbz.exe without the importer: $([math]::Round((Get-Item target/release/rbz.exe).Length / 1MB, 1)) MB\""
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rbz-windows-x64-api
+          path: target/release/rbz.exe
+
   windows-memory:
     # Opens several tabs with the release build and prints how many WebView2
     # processes run and how much memory they use, to keep RAM use in check.

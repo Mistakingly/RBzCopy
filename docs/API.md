@@ -96,7 +96,7 @@ The API only listens on `127.0.0.1`, so it can't be reached from other computers
 | `POST /scrape` | Loads a page and runs your script, or runs a script in a [kept page](#kept-pages). Takes a JSON body ([fields below](#request-fields)). |
 | `GET /scrape?url=…&script=…` | The same, with the fields in the query string (URL-encoded; `block` as `image,font`). Handy for quick tests in a browser address bar or curl. |
 | `POST /close` | Closes a kept page: `{"page": "dpm"}` → `{"ok": true, "closed": true}`. A request running in it ends with `code: "canceled"`. |
-| `POST /cancel` | Ends a running request: `{"request_id": "job-42"}` → `{"ok": true, "canceled": true}`. The request answers at once with `code: "canceled"` and its page is closed (a kept one too). `canceled` is false when no request with that id is running. |
+| `POST /cancel` | Ends a request: `{"request_id": "job-42"}` → `{"ok": true, "canceled": true}`. Works while the request still waits for a free page (or its turn in a kept page) and while it runs. It answers at once with `code: "canceled"`. A running request's page is closed (a kept one too); a queued one never gets a page. `canceled` is false when no request with that id is waiting or running. |
 | `GET /pages` | Lists kept pages: `{"ok": true, "pages": [{"page": "dpm", "busy": false, "idle_ms": 5300, "keep_ms": 120000}]}`. |
 | `POST /shutdown` | Quits a headless RBz. Refused (403) when the API is served by the normal browser window, so a script can't close your browser. |
 
@@ -250,8 +250,9 @@ How kept pages behave:
 - A page is only kept when it loaded: the first request answered `ok: true`, or only its script failed (`code: "script"`). Otherwise there is nothing to keep and a later `"page"` request gets `no_page`.
 - A kept page runs **one request at a time**. Others for the same page queue up, each within its own `timeout_ms`, and get `busy` if their turn doesn't come in time.
 - A kept page counts as one of the open pages (see `--max-pages`) until it closes.
-- It closes after `keep_ms` with no requests (default one minute), on `POST /close`, when a request in it times out or is canceled (the script may still be stuck), or when another request keeps a new page under the same name.
-- If the page navigates by itself, later scripts run in the new document.
+- It closes after `keep_ms` with no requests (default one minute), on `POST /close`, when a request in it times out or is canceled while running (the script may still be stuck), or when another request keeps a new page under the same name.
+- If the page navigates while a script runs (it reloads, or the site shows its bot check again), the script's result is lost: the request ends with `code: "navigation"` and the page is closed. Open it again with `url` and `keep`.
+- If the page navigates by itself between requests, later scripts run in the new document.
 - `html`, `text`, `block` and `block_ads` apply per request, also in a kept page.
 - When a kept page is gone, requests for it answer 404 with `code: "no_page"`: open it again with `url` and `keep`.
 
@@ -264,7 +265,7 @@ Every error answer has a `code` next to `error`. Programs should match on `code`
 | `bot_check` | 200 | The page stayed on a "Just a moment…" style check until the timeout. | Someone has to pass the check (see [bot checks](#cloudflare-and-other-bot-checks)). |
 | `wait_for` | 200 | The `wait_for` selector (or `rbz.waitFor` in your script) never matched. | The site's layout changed, or the data didn't load. |
 | `script` | 200 | Your script threw, or has a syntax error. `error` has the message. | A bug in the script, or the page differs from what it expects. |
-| `navigation` | 200 | The page didn't load: DNS, TLS, refused or reset connections, or an HTTP error with no page. | Retry later. |
+| `navigation` | 200 | The page didn't load (DNS, TLS, refused or reset connections, or an HTTP error with no page), or it navigated away while the script ran. | Retry later. |
 | `timeout` | 504 | The request ran past `timeout_ms`. | Retry later, or raise `timeout_ms`. |
 | `busy` | 503 | No free page (or no turn in a kept page) before the timeout. | Retry later, or send fewer requests at once. |
 | `canceled` | 409 | Stopped by `POST /cancel` or `POST /close`. | |
@@ -458,7 +459,9 @@ Everything else RBz logs goes to stderr. Read (or discard) stdout and stderr so 
 
 **Stopping it:** `POST /shutdown`, or simply exit your program when you used `--parent-pid`.
 
-**Versions.** Tagged versions (`v0.2.0` and so on) are published on the repository's Releases page as `rbz-<version>-windows-x64.exe` and `.zip`, with a `SHA256SUMS.txt`, so you can pin and verify the exact build you bundle. `GET /health` returns the running `version`.
+**A smaller build.** The normal `rbz.exe` can import passwords, cookies and history from Chrome and Firefox (Settings › Import; never in headless mode). To ship a copy without that code, which is smaller and less likely to worry antivirus programs, build it with `cargo build --release -p rbz --no-default-features`. Everything else, the API included, is the same. Releases include this build as `rbz-<version>-windows-x64-api.exe`.
+
+**Versions.** Tagged versions (`v0.1.0` and so on; made by pushing a tag or with Releases › Draft a new release on GitHub) are published on the repository's Releases page as `rbz-<version>-windows-x64.exe` and `.zip`, with a `SHA256SUMS.txt`, so you can pin and verify the exact build you bundle. `GET /health` returns the running `version`.
 
 **Disconnects.** RBz can't tell when your HTTP client hangs up, so a request you abandon keeps its page until its `timeout_ms`. To stop one early, give it a `request_id` and call `POST /cancel`.
 
