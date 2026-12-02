@@ -18,6 +18,8 @@ serde_json = "1"
 [target.'cfg(windows)'.dependencies]
 # The file picker for importing a password CSV file.
 rfd = { version = "0.15", default-features = false }
+# Waiting for the parent process (--parent-pid).
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Threading"] }
 
 [build-dependencies]
 winresource = "0.1"

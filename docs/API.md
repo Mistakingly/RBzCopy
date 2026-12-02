@@ -12,9 +12,13 @@ Because it uses a real browser engine (WebView2 on Windows), it works on sites t
 - [The answer](#the-answer)
 - [Writing the script](#writing-the-script)
 - [Waiting for the page](#waiting-for-the-page)
+- [Kept pages](#kept-pages)
+- [Error codes](#error-codes)
 - [Examples](#examples)
 - [Cloudflare and other bot checks](#cloudflare-and-other-bot-checks)
+- [Running RBz from another program](#running-rbz-from-another-program)
 - [Running it on another PC](#running-it-on-another-pc)
+- [Linux](#linux)
 - [Limits and memory](#limits-and-memory)
 - [Troubleshooting](#troubleshooting)
 
@@ -49,12 +53,20 @@ The API is off unless you turn it on, in one of two ways:
 
 Other start options:
 
-- `rbz.exe --api` opens the normal browser with the API on for that run, without changing the setting.
-- `--api-port 9300` (or the environment variable `RBZ_API_PORT=9300`) listens on another port. The default is **9223**.
+| Option | Environment variable | Meaning |
+| --- | --- | --- |
+| `--api` | | Opens the normal browser with the API on for that run, without changing the setting. |
+| `--api-port N` | `RBZ_API_PORT` | Listen on port N instead of **9223**. `0` picks any free port; the [ready line](#running-rbz-from-another-program) says which. |
+| `--data-dir PATH` | `RBZ_DATA_DIR` | Keep everything (settings, token, history, cookies and the browser profile, the ad-block list cache) in this folder instead of `%APPDATA%\RBz` and `%LOCALAPPDATA%\RBz`. The folder is made if needed. |
+| `--max-pages N` | `RBZ_MAX_PAGES` | Pages open at once (1 to 16, default 4). |
+| `--parent-pid PID` | | Quit when that process ends. |
+| | `RBZ_API_TOKEN` | Use this token instead of the one in `api-token.txt`. |
 
-Only one RBz can serve the API on a port. If the browser already serves it and you start `rbz.exe --headless` too, the headless copy notices and quits, so your script can always just try to start it.
+Options take `--name value` or `--name=value`.
 
-The headless copy uses the same profile as the browser, so it has your cookies and sign-ins. It never changes your saved tabs.
+Only one RBz can serve the API on a port. A headless RBz that can't get its port **fails loudly**: it prints an error line, and exits with code 2 (see [Running RBz from another program](#running-rbz-from-another-program)), so a program never ends up talking to some other RBz by mistake. The normal browser window just logs it and runs without the API.
+
+The headless copy uses the same profile as the browser (unless you give it `--data-dir`), so it has your cookies and sign-ins. It never changes your saved tabs.
 
 ## The token
 
@@ -72,24 +84,33 @@ Send it in any one of these ways:
 | Header | `X-RBz-Token: 3f9c…` |
 | Query string | `?token=3f9c…` |
 
+Programs should always use the `Authorization: Bearer` header. The query string form is only for quick tests in a browser address bar: it puts the token in the URL, where it can end up in logs and shell history.
+
 The API only listens on `127.0.0.1`, so it can't be reached from other computers. It also refuses requests from web pages (anything with an `Origin` header), so a website you visit can't call it either.
 
 ## Endpoints
 
 | Method and path | What it does |
 | --- | --- |
-| `GET /health` | Says whether the API is up: `{"ok": true, "name": "rbz", "version": "0.1.0"}`. No token needed. |
-| `POST /scrape` | Loads a page and runs your script. Takes a JSON body ([fields below](#request-fields)). |
-| `GET /scrape?url=…&script=…` | The same, with the fields in the query string (URL-encoded). Handy for quick tests in a browser address bar or curl. |
+| `GET /health` | Says whether the API is up: `{"ok": true, "name": "rbz", "version": "0.1.0", "ready": true, "headless": true, "max_pages": 4}`. `ready` turns true once pages can be opened. No token needed. |
+| `POST /scrape` | Loads a page and runs your script, or runs a script in a [kept page](#kept-pages). Takes a JSON body ([fields below](#request-fields)). |
+| `GET /scrape?url=…&script=…` | The same, with the fields in the query string (URL-encoded; `block` as `image,font`). Handy for quick tests in a browser address bar or curl. |
+| `POST /close` | Closes a kept page: `{"page": "dpm"}` → `{"ok": true, "closed": true}`. A request running in it ends with `code: "canceled"`. |
+| `POST /cancel` | Ends a running request: `{"request_id": "job-42"}` → `{"ok": true, "canceled": true}`. The request answers at once with `code: "canceled"` and its page is closed (a kept one too). `canceled` is false when no request with that id is running. |
+| `GET /pages` | Lists kept pages: `{"ok": true, "pages": [{"page": "dpm", "busy": false, "idle_ms": 5300, "keep_ms": 120000}]}`. |
 | `POST /shutdown` | Quits a headless RBz. Refused (403) when the API is served by the normal browser window, so a script can't close your browser. |
 
 ## Request fields
 
-Only `url` is required.
+Give either `url` (open a page) or `page` (use a kept page), not both.
 
 | Field | Type | Default | Meaning |
 | --- | --- | --- | --- |
-| `url` | string | (required) | The page to open. Must start with `http://` or `https://`. |
+| `url` | string | | The page to open. Must start with `http://` or `https://`. |
+| `page` | string | | Run the script in this [kept page](#kept-pages) instead, without loading anything. The wait fields below don't apply. |
+| `keep` | string | | With `url`: keep the page open afterwards under this name. Names are 1-64 letters, digits, `-`, `_`, `.` or `:`. |
+| `keep_ms` | number | `60000` | Close a kept page after this long without requests (1000 to 1800000). Sent with `page`, it changes the page's time. |
+| `request_id` | string | | A name of your choosing, so you can stop the request with `POST /cancel`. Same rules as `keep`; two running requests can't share one. |
 | `script` | string | none | JavaScript to run in the page once it is ready. See [Writing the script](#writing-the-script). Without a script, `result` is `null` (useful with `html` or `text`). |
 | `wait_until` | string | `"load"` | When the page counts as loaded: `"domcontentloaded"` (HTML parsed), `"load"` (images and scripts loaded too), or `"networkidle"` (after load, no requests for half a second). |
 | `wait_for` | string | none | A CSS selector. Waits until an element matching it exists before running the script. **The most reliable way to wait for data a page fetches with JavaScript.** |
@@ -97,6 +118,11 @@ Only `url` is required.
 | `timeout_ms` | number | `30000` | Give up after this long (1000 to 300000). |
 | `html` | bool | `false` | Add the page's full HTML (`document.documentElement.outerHTML`) to the answer. |
 | `text` | bool | `false` | Add the page's visible text (`document.body.innerText`) to the answer. |
+| `block` | list | `[]` | Kinds of resources the page may not load: any of `"image"`, `"media"`, `"font"`, `"stylesheet"`. Pages load faster and use less memory. Scripts and fetches are never blocked (bot checks need them). Windows only; elsewhere it is ignored. |
+| `block_ads` | bool | the setting | Block ads and trackers in this page, whatever Settings › "Block ads and trackers" says. Leave it out to follow the setting. Windows only. |
+| `on_bot_check` | string | `"fail"` | `"show"`: when the page hits a bot check, show it in a window so someone at the PC can pass it, and keep waiting (up to `timeout_ms`). See [bot checks](#cloudflare-and-other-bot-checks). |
+
+The `timeout_ms` clock starts when RBz gets the request, so time spent waiting for a free page counts too. A request that can't get a page before its timeout ends with `code: "busy"`.
 
 The waits happen in this order: `wait_until`, then any bot check clearing, then `wait_for`, then `wait_ms`, then your script.
 
@@ -110,6 +136,7 @@ Always JSON:
   "result": ["Aatrox", "Ahri", "Akali"],
   "url": "https://www.leagueoflegends.com/en-us/champions/",
   "title": "Champions",
+  "status": 200,
   "html": "<html>…",
   "text": "…",
   "elapsed_ms": 2088
@@ -120,9 +147,11 @@ Always JSON:
 | --- | --- |
 | `ok` | `true` if the page loaded and your script finished without throwing. |
 | `result` | What your script returned, as JSON. |
-| `error` | Only when `ok` is false: what went wrong, for example `"timed out waiting for .stats-table"`, `"the script has a syntax error"`, or the message your script threw. |
+| `code` | Only when `ok` is false: what kind of failure it was, for programs. See [Error codes](#error-codes). |
+| `error` | Only when `ok` is false: what went wrong, for people, for example `"timed out waiting for .stats-table"`, `"the script has a syntax error"`, or the message your script threw. The wording may change; match on `code` instead. |
 | `url` | Where the page ended up, after redirects. |
 | `title` | The page's title. |
+| `status` | The HTTP status of the page's main document (200, 404, 500…), so you can tell a missing page from an empty one. A 404 page still loads and runs your script, so check it yourself. `null` when the engine doesn't say (a few cached or local pages). In a kept page, the status of its last load. |
 | `html`, `text` | Only when you asked for them. Also sent when `ok` is false, which helps you see what the page showed. |
 | `elapsed_ms` | How long the whole request took. |
 
@@ -130,13 +159,15 @@ HTTP status codes:
 
 | Status | When |
 | --- | --- |
-| 200 | The page answered. Check `ok`: a script that threw is still a 200 with `ok: false`. |
-| 400 | The request is wrong: no `url`, a body that isn't JSON, an unknown `wait_until`. |
-| 401 | Missing or wrong token. |
-| 403 | A request from a web page, or `/shutdown` on the normal browser. |
-| 404 | Unknown path. |
-| 503 | The API was turned off in Settings. |
-| 504 | Timed out (`timeout_ms`, or `wait_for` never matched). |
+| 200 | The page answered. Check `ok`: a script that threw, a `wait_for` that never matched, a bot check or a page that failed to load are all a 200 with `ok: false` and a `code`. |
+| 400 | The request is wrong (`bad_request`): no `url`, a body that isn't JSON, an unknown `wait_until`. |
+| 401 | Missing or wrong token (`unauthorized`). |
+| 403 | A request from a web page, or `/shutdown` on the normal browser (`forbidden`). |
+| 404 | No kept page with that name (`no_page`), or an unknown path (`not_found`). |
+| 409 | The request was canceled (`canceled`). |
+| 500 | RBz couldn't open a page at all (`internal`). |
+| 503 | No free page before the timeout (`busy`), or the API was turned off in Settings (`disabled`). |
+| 504 | The whole request ran past `timeout_ms` (`timeout`). |
 
 ## Writing the script
 
@@ -195,6 +226,55 @@ Most mistakes in scraping come from reading the page too early. Pick the wait th
 | You need several steps (click a tab, then wait) | Do it in the script with `await rbz.waitFor(...)` |
 
 `networkidle` can finish early on a page that waits a while before fetching, so `wait_for` is the safer choice when you can.
+
+## Kept pages
+
+Normally every request opens a fresh page and closes it afterwards, so each one pays a full page load (and any bot check) again. When you need several things from one site, keep one page open and run scripts in it:
+
+```jsonc
+// 1. Open the page and keep it, under a name of your choosing.
+POST /scrape  {"url": "https://dpm.lol/", "keep": "dpm", "keep_ms": 120000, "script": "document.title"}
+
+// 2. Run more scripts in it. No "url": nothing loads, the script runs at once.
+POST /scrape  {"page": "dpm", "script": "const r = await fetch('/v1/search?gameName=Faker'); return r.json()"}
+POST /scrape  {"page": "dpm", "script": "return Promise.all(paths.map(p => fetch(p).then(r => r.text())))"}
+
+// 3. Close it when done (or let it expire after keep_ms without requests).
+POST /close   {"page": "dpm"}
+```
+
+Same-origin `fetch()` calls from a kept page carry the site's cookies (including a passed bot check), which makes "one page load plus many fetches" the fastest way to read a site that has a JSON API of its own.
+
+How kept pages behave:
+
+- A page is only kept when it loaded: the first request answered `ok: true`, or only its script failed (`code: "script"`). Otherwise there is nothing to keep and a later `"page"` request gets `no_page`.
+- A kept page runs **one request at a time**. Others for the same page queue up, each within its own `timeout_ms`, and get `busy` if their turn doesn't come in time.
+- A kept page counts as one of the open pages (see `--max-pages`) until it closes.
+- It closes after `keep_ms` with no requests (default one minute), on `POST /close`, when a request in it times out or is canceled (the script may still be stuck), or when another request keeps a new page under the same name.
+- If the page navigates by itself, later scripts run in the new document.
+- `html`, `text`, `block` and `block_ads` apply per request, also in a kept page.
+- When a kept page is gone, requests for it answer 404 with `code: "no_page"`: open it again with `url` and `keep`.
+
+## Error codes
+
+Every error answer has a `code` next to `error`. Programs should match on `code`, not on the text.
+
+| `code` | HTTP | Meaning | Usually |
+| --- | --- | --- | --- |
+| `bot_check` | 200 | The page stayed on a "Just a moment…" style check until the timeout. | Someone has to pass the check (see [bot checks](#cloudflare-and-other-bot-checks)). |
+| `wait_for` | 200 | The `wait_for` selector (or `rbz.waitFor` in your script) never matched. | The site's layout changed, or the data didn't load. |
+| `script` | 200 | Your script threw, or has a syntax error. `error` has the message. | A bug in the script, or the page differs from what it expects. |
+| `navigation` | 200 | The page didn't load: DNS, TLS, refused or reset connections, or an HTTP error with no page. | Retry later. |
+| `timeout` | 504 | The request ran past `timeout_ms`. | Retry later, or raise `timeout_ms`. |
+| `busy` | 503 | No free page (or no turn in a kept page) before the timeout. | Retry later, or send fewer requests at once. |
+| `canceled` | 409 | Stopped by `POST /cancel` or `POST /close`. | |
+| `no_page` | 404 | No kept page with that name. | Open it again with `url` and `keep`. |
+| `bad_request` | 400 | The request itself is wrong. | Fix the request. |
+| `unauthorized` | 401 | Missing or wrong token. | |
+| `forbidden` | 403 | From a web page, or `/shutdown` on the normal browser. | |
+| `disabled` | 503 | The API is turned off in Settings. | |
+| `not_found` | 404 | Unknown endpoint. | |
+| `internal` | 500 | RBz couldn't create a page. | Retry; if it keeps happening, restart RBz. |
 
 ## Examples
 
@@ -333,11 +413,54 @@ Be kind to the sites: a short pause between requests (`time.sleep(1)`) lowers th
 Some sites, dpm.lol among them, sometimes show a "Just a moment…" / "Performing security verification" page first. RBz handles it like this:
 
 1. If the check passes by itself (it usually does for a normal home PC), RBz waits for the real page and carries on. Nothing for you to do.
-2. If it needs a click or never passes, the request ends with `ok: false` and the error `stuck on the site's bot check; open the site once in RBz and pass it there, then try again`.
+2. If it needs a click or never passes, the request ends with `ok: false` and `code: "bot_check"`.
 
-To fix the second case, **open the site once in the normal RBz window and pass the check there**. The API uses the same profile, so the cookie that proves you passed (it lasts for days to weeks) is used by your scripts too. When it runs out, do it again.
+To fix the second case, either:
+
+- **Open the site once in the normal RBz window and pass the check there.** The API uses the same profile, so the cookie that proves you passed (it lasts for days to weeks) is used by your scripts too. When it runs out, do it again. (With `--data-dir`, use a normal RBz started with the same `--data-dir`.)
+- **Or send `"on_bot_check": "show"`.** When the page hits the check, RBz shows it: a headless RBz opens its window with the page in it, and the normal browser shows it over its own window. Someone at the PC clicks the check; once the real page loads, the window hides again and the request carries on. It still ends with `bot_check` if nobody passes it before `timeout_ms`, so give it a long timeout (up to 300000). A headless RBz can only show the window on Windows.
+
+Once passed, keep the page with `keep` so later requests don't meet the check again.
 
 Bot checks are stricter for cloud servers and VPNs. On GitHub's test machines dpm.lol never let the API through, while ordinary sites worked.
+
+## Running RBz from another program
+
+A program can ship `rbz.exe` next to itself and run it as a private, headless child process. Start it like this:
+
+```text
+rbz.exe --headless --data-dir <your work dir>\rbz --api-port 0 --parent-pid <your pid>
+```
+
+with the environment variable `RBZ_API_TOKEN` set to a random value you make for each start.
+
+- **`--data-dir`** keeps the bundled copy's profile, cookies, settings and token in your folder. It never touches a personal RBz install on the same PC, and that one never sees it.
+- **`--api-port 0`** picks a free port, so two programs (or a personal RBz on 9223) never collide.
+- **`--parent-pid`** makes RBz quit when your program exits or crashes. RBz checks for this continuously and quits within a second or so.
+- **`RBZ_API_TOKEN`** means no token file needs reading, and a stale RBz from an earlier run can't answer your requests.
+
+**The ready line.** RBz writes one JSON line to stdout when it can run jobs:
+
+```json
+{"event":"ready","port":53122,"version":"0.1.0","pid":4242,"data_dir":"C:\\work\\rbz"}
+```
+
+Wait for it, take `port` from it, then send requests. (`GET /health` also says `"ready": true` from then on, and its `version` lets you check for a minimum version.)
+
+**Startup failures** also come as one JSON line on stdout, then RBz exits with a non-zero code:
+
+| Exit code | Line | Meaning |
+| --- | --- | --- |
+| 2 | `{"event":"error","code":"port_in_use","error":"…"}` | The port is taken. Only happens with a fixed `--api-port`. |
+| 1 | `{"event":"error","code":"data_dir","error":"…"}` | The data folder couldn't be made. |
+
+Everything else RBz logs goes to stderr. Read (or discard) stdout and stderr so the pipes never fill up.
+
+**Stopping it:** `POST /shutdown`, or simply exit your program when you used `--parent-pid`.
+
+**Versions.** Tagged versions (`v0.2.0` and so on) are published on the repository's Releases page as `rbz-<version>-windows-x64.exe` and `.zip`, with a `SHA256SUMS.txt`, so you can pin and verify the exact build you bundle. `GET /health` returns the running `version`.
+
+**Disconnects.** RBz can't tell when your HTTP client hangs up, so a request you abandon keeps its page until its `timeout_ms`. To stop one early, give it a `request_id` and call `POST /cancel`.
 
 ## Running it on another PC
 
@@ -350,10 +473,21 @@ To use the API on a friend's PC (or a second computer of yours):
 
 The script has to run on the same PC as RBz, because the API only accepts connections from the PC itself. This is deliberate, so nobody on the network can drive the browser. If you really need to reach it from another computer, use an SSH tunnel rather than opening it up, for example `ssh -L 9223:127.0.0.1:9223 friend-pc`.
 
+## Linux
+
+RBz also runs on Linux (WebKitGTK), but it needs an X11 display even with `--headless`, because the engine draws pages inside a window. On a machine without a desktop, run it under Xvfb:
+
+```sh
+sudo apt-get install xvfb libwebkit2gtk-4.1-0 libxkbcommon-x11-0
+xvfb-run -a ./rbz --headless --data-dir ./rbz-data --api-port 0
+```
+
+Differences from Windows: `block` and `block_ads` are ignored, `on_bot_check: "show"` can't show a window from a headless RBz, and there are no release builds for Linux yet. Everything else (kept pages, codes, `status`, the ready line) works the same.
+
 ## Limits and memory
 
-- At most **4 pages** load at once. More requests wait their turn rather than failing.
-- Each page is destroyed as soon as its answer is sent. Pages share the browser's WebView2 processes and are counted in its process limit, so a running scrape adds roughly one page's worth of memory. In headless mode, all WebView2 processes exit shortly after the last job.
+- At most **4 pages** are open at once (change it with `--max-pages`; kept pages count). More requests wait their turn, up to their `timeout_ms`, rather than failing.
+- Each page is destroyed as soon as its answer is sent, unless it is [kept](#kept-pages). Pages share the browser's WebView2 processes and are counted in its process limit, so a running scrape adds roughly one page's worth of memory. In headless mode, all WebView2 processes exit shortly after the last job.
 - Ads and trackers are blocked in API pages too (when "Block ads and trackers" is on), which makes pages load faster.
 - `timeout_ms` is at most 5 minutes per request.
 - Pages scraped through the API do not appear in your history and don't change your tabs.
@@ -363,10 +497,12 @@ The script has to run on the same PC as RBz, because the API only accepts connec
 | Problem | Fix |
 | --- | --- |
 | `Connection refused` | The API isn't running: start `rbz.exe --headless` or turn on Settings › Local API. Check the port if you changed it. |
-| `401 missing or wrong token` | Read the token again from `%APPDATA%\RBz\api-token.txt`; it changes if the file was deleted. Make sure there's no extra space or newline. |
+| `401 missing or wrong token` | Read the token again from `%APPDATA%\RBz\api-token.txt` (or `api-token.txt` in your `--data-dir`); it changes if the file was deleted. Make sure there's no extra space or newline. |
 | `503 the API is turned off` | Turn Settings › Local API back on. |
 | `timed out waiting for …` | The selector never matched. Check it with Inspect, raise `timeout_ms`, or look at the page by adding `"text": true` to see what loaded. |
 | `the script has a syntax error` | Try the script in the browser console (F12) on the same page first. |
 | `result` is `null` or empty | The data wasn't there yet: use `wait_for` instead of `wait_until`, or add `wait_ms`. |
-| `stuck on the site's bot check` | See [Cloudflare](#cloudflare-and-other-bot-checks). |
-| `rbz.exe --headless` quits straight away | Another RBz already serves the API on that port. Use that one, or pick another port with `--api-port`. |
+| `code: "bot_check"` | See [Cloudflare](#cloudflare-and-other-bot-checks). |
+| `code: "busy"` | Too many requests at once for the open pages. Send fewer at once, close kept pages you don't need, or raise `--max-pages`. |
+| `code: "no_page"` | The kept page expired or was closed. Open it again with `url` and `keep`, or raise `keep_ms`. |
+| `rbz.exe --headless` quits straight away with exit code 2 | Another RBz (or another program) already uses that port. Use that one, pick another port with `--api-port`, or use `--api-port 0`. |

@@ -11,10 +11,24 @@ mod url;
 mod windows;
 mod wry_backend;
 
-pub use headless::HeadlessPage;
+pub use headless::{HeadlessPage, RequestRules};
 pub use url::{normalize_input, set_search_url};
 pub use wry_backend::WryEngine;
 pub use wry_backend::{js_string, webview2_user_data};
+
+/// Keeps every file RBz writes (settings, history, the browser profile, the
+/// ad-block list cache) under `dir` instead of the usual per-user folders.
+/// Call it once at start-up, before any webview exists.
+pub fn set_data_dir(dir: std::path::PathBuf) {
+    let _ = DATA_DIR.set(dir);
+}
+
+/// The folder set with [`set_data_dir`], if any.
+pub fn data_dir() -> Option<&'static std::path::Path> {
+    DATA_DIR.get().map(|d| d.as_path())
+}
+
+static DATA_DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
 
 /// A cookie to add to the browser's cookie jar (see [`WryEngine::add_cookies`]).
 #[derive(Debug, Clone, PartialEq)]

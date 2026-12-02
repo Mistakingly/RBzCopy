@@ -75,19 +75,137 @@ thread_local! {
     static API_PAGES: RefCell<HashMap<u64, ApiPage>> = RefCell::new(HashMap::new());
 }
 
-/// A page working on an API job.
+/// A page opened through the local API.
 struct ApiPage {
     page: HeadlessPage,
-    job: std::sync::Arc<api::Job>,
-    /// Counts tries at running the job's script, to match parse checks.
+    /// The job running in the page; `None` while a kept page waits for its
+    /// next request.
+    job: Option<std::sync::Arc<api::Job>>,
+    /// The page stays open after its job (`keep`).
+    keep: bool,
+    /// Still loading for its first job: the script runs once it is ready.
+    loading: bool,
+    /// Counts runs of a script in the page, to match their answers.
     attempt: u32,
     /// Whether the script is run as a function body rather than an expression.
     as_body: bool,
+    /// The main document's HTTP status, from the last navigation.
+    status: Option<u16>,
+    /// The page's driver script runs in the current document.
+    alive: bool,
+    /// Shown in the window so someone can pass a bot check.
+    shown: bool,
 }
+
+/// Where API pages sit: far outside the window, but "visible", so they
+/// render and run their timers at full speed while nobody can see them.
+const API_PAGE_BOUNDS: Bounds = Bounds {
+    x: -20_000.0,
+    y: 0.0,
+    width: 1280.0,
+    height: 900.0,
+};
 
 /// Whether RBz was started with `--headless`: no window, only the API.
 fn headless_flag() -> bool {
     std::env::args().any(|a| a == "--headless")
+}
+
+/// The value of a command-line option, given as `--name value` or
+/// `--name=value`.
+fn arg_value(name: &str) -> Option<String> {
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == name {
+            return args.next();
+        }
+        if let Some(value) = arg
+            .strip_prefix(name)
+            .and_then(|rest| rest.strip_prefix('='))
+        {
+            return Some(value.to_string());
+        }
+    }
+    None
+}
+
+/// Tells a program that started RBz (and reads its stdout) why it stops,
+/// then exits with `code`.
+fn fail_startup(code: &str, message: &str, exit_code: i32) -> ! {
+    eprintln!("rbz: {message}");
+    println!(
+        "{}",
+        serde_json::json!({"event": "error", "code": code, "error": message})
+    );
+    std::process::exit(exit_code);
+}
+
+/// `--data-dir PATH` (or RBZ_DATA_DIR): keep settings, history, the API
+/// token and the browser profile in that folder, apart from the normal RBz.
+fn use_data_dir() {
+    let Some(dir) = arg_value("--data-dir").or_else(|| {
+        std::env::var("RBZ_DATA_DIR")
+            .ok()
+            .filter(|d| !d.trim().is_empty())
+    }) else {
+        return;
+    };
+    let dir = std::path::absolute(dir.trim()).unwrap_or_else(|_| dir.trim().into());
+    if let Err(err) = std::fs::create_dir_all(&dir) {
+        fail_startup(
+            "data_dir",
+            &format!("could not create the data folder {}: {err}", dir.display()),
+            1,
+        );
+    }
+    rbz_engine::set_data_dir(dir);
+}
+
+/// `--parent-pid PID`: quit when that process ends, so a program that runs
+/// RBz in the background doesn't leave it behind if it crashes.
+fn watch_parent() {
+    let Some(pid) = arg_value("--parent-pid").and_then(|p| p.trim().parse::<u32>().ok()) else {
+        return;
+    };
+    std::thread::spawn(move || {
+        wait_for_exit(pid);
+        eprintln!("rbz: parent process {pid} is gone; quitting");
+        api::send(api::Call::Quit);
+        // In case the UI thread can't quit cleanly.
+        std::thread::sleep(Duration::from_secs(5));
+        std::process::exit(0);
+    });
+}
+
+/// Returns once process `pid` has ended (or at once if it doesn't exist).
+#[cfg(windows)]
+fn wait_for_exit(pid: u32) {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{
+        INFINITE, OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+    };
+    // SAFETY: plain Win32 calls on a handle this function owns.
+    unsafe {
+        let Ok(process) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) else {
+            return;
+        };
+        WaitForSingleObject(process, INFINITE);
+        let _ = CloseHandle(process);
+    }
+}
+
+#[cfg(not(windows))]
+fn wait_for_exit(pid: u32) {
+    let alive = || {
+        std::process::Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    };
+    while alive() {
+        std::thread::sleep(Duration::from_secs(1));
+    }
 }
 
 fn api_calls() -> impl Stream<Item = Message> {
@@ -136,6 +254,8 @@ fn engine_events() -> impl Stream<Item = Message> {
 }
 
 fn main() -> iced::Result {
+    use_data_dir();
+    watch_parent();
     prefer_x11();
     if let Err(err) = rbz_engine::init_platform() {
         eprintln!("rbz: could not initialise the platform toolkit: {err}");
@@ -163,6 +283,9 @@ fn main() -> iced::Result {
 /// Where RBz keeps its settings and session.
 fn config_dir() -> Option<std::path::PathBuf> {
     use std::path::PathBuf;
+    if let Some(dir) = rbz_engine::data_dir() {
+        return Some(dir.to_path_buf());
+    }
     let base = if cfg!(windows) {
         std::env::var_os("APPDATA").map(PathBuf::from)
     } else {
@@ -270,6 +393,10 @@ struct Browser {
     headless: bool,
     /// API jobs that arrived before the window was ready.
     api_waiting: Vec<std::sync::Arc<api::Job>>,
+    /// The port the API listens on, once it does.
+    api_port: Option<u16>,
+    /// API pages shown for a bot check right now.
+    api_shown: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -392,7 +519,19 @@ impl Browser {
         let api_on =
             browser.headless || browser.settings.api || std::env::args().any(|a| a == "--api");
         if api_on {
-            api::set_enabled(true, browser.headless);
+            match api::set_enabled(true, browser.headless) {
+                Ok(port) => browser.api_port = Some(port),
+                // A headless RBz is only there for the API: a program that
+                // started it must not end up talking to another RBz.
+                Err(err) if browser.headless => fail_startup(
+                    "port_in_use",
+                    &format!(
+                        "{err}; is another RBz (or another program) using this port? Use --api-port to pick another, or 0 for any free one"
+                    ),
+                    2,
+                ),
+                Err(err) => eprintln!("rbz: API {err}"),
+            }
         }
         // Restore the last session: tabs come back unloaded, except the one
         // that was active, which loads once the window is ready.
@@ -915,32 +1054,269 @@ impl Browser {
                 }
                 return self.open_api_page(job);
             }
-            api::Call::Close(id) => {
-                API_PAGES.with_borrow_mut(|pages| pages.remove(&id));
-            }
-            api::Call::Quit => return iced::exit(),
-            api::Call::Page(id, text) => {
-                let message: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
-                match message.get("t").and_then(|t| t.as_str()) {
-                    Some("ready") => run_api_script(id, None),
-                    Some("unparsed") => {
-                        let attempt = message.get("attempt").and_then(|a| a.as_u64());
-                        run_api_script(id, attempt.map(|a| a as u32));
-                    }
-                    Some("done") => {
-                        if let Some(page) = API_PAGES.with_borrow_mut(|pages| pages.remove(&id)) {
-                            let mut answer = message;
-                            if let Some(map) = answer.as_object_mut() {
-                                map.remove("t");
-                            }
-                            page.job.answer(answer);
-                        }
-                    }
-                    _ => {}
+            api::Call::Run(job) => {
+                let missing = API_PAGES.with_borrow_mut(|pages| {
+                    let Some(page) = pages.get_mut(&job.page) else {
+                        return true;
+                    };
+                    page.page.set_rules(job.request.rules);
+                    page.page.run_script(&job.request.output_flags());
+                    page.job = Some(job.clone());
+                    page.loading = false;
+                    page.as_body = false;
+                    false
+                });
+                if missing {
+                    job.answer(api::error("no_page", "the kept page is gone"));
+                } else {
+                    run_api_script(job.page, None);
                 }
             }
+            api::Call::Close(id) => {
+                self.api_waiting.retain(|job| job.page != id);
+                if let Some(page) = API_PAGES.with_borrow_mut(|pages| pages.remove(&id)) {
+                    if let Some(job) = &page.job {
+                        job.answer(api::error("canceled", "the page was closed"));
+                    }
+                    if page.shown {
+                        return self.hide_api_page(None);
+                    }
+                }
+            }
+            api::Call::Quit => return iced::exit(),
+            api::Call::Page(id, text) => return self.api_page_message(id, &text),
         }
         Task::none()
+    }
+
+    /// The job of page `id` when the page failed to open, dropping the page.
+    fn api_waiting_for_page(&mut self, id: u64) -> Option<std::sync::Arc<api::Job>> {
+        API_PAGES
+            .with_borrow_mut(|pages| pages.remove(&id))
+            .and_then(|page| page.job)
+    }
+
+    /// Handles what an API page's driver (or its navigation events) said.
+    fn api_page_message(&mut self, id: u64, text: &str) -> Task<Message> {
+        let message: serde_json::Value = serde_json::from_str(text).unwrap_or_default();
+        let kind = message.get("t").and_then(|t| t.as_str()).unwrap_or("");
+        let run = message
+            .get("run")
+            .and_then(|r| r.as_u64())
+            .map(|r| r as u32);
+        match kind {
+            "alive" => {
+                with_api_page(id, |page| page.alive = true);
+            }
+            "navstart" => {
+                with_api_page(id, |page| {
+                    page.alive = false;
+                    page.status = None;
+                });
+            }
+            "navdone" => {
+                let ok = message.get("ok").and_then(|v| v.as_bool()).unwrap_or(true);
+                let status = message
+                    .get("status")
+                    .and_then(|v| v.as_u64())
+                    .filter(|s| *s > 0)
+                    .map(|s| s as u16);
+                let error = message.get("error").and_then(|v| v.as_str()).unwrap_or("");
+                let loading = with_api_page(id, |page| {
+                    if status.is_some() {
+                        page.status = status;
+                    }
+                    page.loading
+                })
+                .unwrap_or(false);
+                if ok || !loading || error == "canceled" {
+                    return Task::none();
+                }
+                match status {
+                    // No answer from the server at all.
+                    None => {
+                        return self.end_api_page(
+                            id,
+                            api::error("navigation", format!("could not load the page: {error}")),
+                        );
+                    }
+                    // An HTTP error. If the server sent a page, the driver
+                    // runs in it and answers; if not, the engine shows its
+                    // own error page, where nothing answers.
+                    Some(_) => {
+                        std::thread::spawn(move || {
+                            std::thread::sleep(Duration::from_millis(1500));
+                            api::send(api::Call::Page(id, r#"{"t":"navcheck"}"#.into()));
+                        });
+                    }
+                }
+            }
+            // The engine shows its own error page. The failed navigation
+            // usually says why first; if not, end the job shortly.
+            "errorpage" => {
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(500));
+                    api::send(api::Call::Page(id, r#"{"t":"navcheck"}"#.into()));
+                });
+            }
+            "navcheck" => {
+                let dead = with_api_page(id, |page| page.loading && !page.alive);
+                if let Some(true) = dead {
+                    let status = with_api_page(id, |page| page.status).flatten();
+                    let mut answer = api::error(
+                        "navigation",
+                        format!(
+                            "could not load the page{}",
+                            status.map_or(String::new(), |s| format!(" (HTTP {s})"))
+                        ),
+                    );
+                    answer["status"] = serde_json::json!(status);
+                    return self.end_api_page(id, answer);
+                }
+            }
+            "botcheck" => {
+                let show = with_api_page(id, |page| {
+                    let wanted = page.loading
+                        && !page.shown
+                        && page.job.as_ref().is_some_and(|j| j.request.show_bot_check);
+                    if wanted {
+                        page.shown = true;
+                    }
+                    wanted
+                });
+                if show == Some(true) {
+                    return self.show_api_page(id);
+                }
+            }
+            "ready" => {
+                let start = with_api_page(id, |page| {
+                    let start = page.loading && page.job.is_some();
+                    page.loading = false;
+                    (start, std::mem::take(&mut page.shown))
+                });
+                if let Some((start, shown)) = start {
+                    if start {
+                        run_api_script(id, None);
+                    }
+                    if shown {
+                        return self.hide_api_page(Some(id));
+                    }
+                }
+            }
+            "unparsed" => run_api_script(id, run),
+            "nodriver" => {
+                let current = with_api_page(id, |page| Some(page.attempt) == run);
+                if current == Some(true) {
+                    return self.end_api_page(
+                        id,
+                        api::error(
+                            "navigation",
+                            "the page can't run scripts (it navigated to an error page?)",
+                        ),
+                    );
+                }
+            }
+            "done" => {
+                // Answers from the page's own load (run 0) count while it
+                // loads; a script's answer counts if it is the latest run.
+                let current = with_api_page(id, |page| {
+                    page.job.is_some()
+                        && match run {
+                            Some(0) | None => page.loading,
+                            Some(run) => !page.loading && run == page.attempt,
+                        }
+                });
+                if current == Some(true) {
+                    let mut answer = message;
+                    if let Some(map) = answer.as_object_mut() {
+                        map.remove("t");
+                        map.remove("run");
+                    }
+                    return self.end_api_page(id, answer);
+                }
+            }
+            _ => {}
+        }
+        Task::none()
+    }
+
+    /// Sends the answer for page `id`'s job. The page stays if it is kept
+    /// and the answer allows it; otherwise it is destroyed.
+    fn end_api_page(&mut self, id: u64, mut answer: serde_json::Value) -> Task<Message> {
+        let ended = API_PAGES.with_borrow_mut(|pages| {
+            let page = pages.get_mut(&id)?;
+            let job = page.job.take()?;
+            if answer.get("status").is_none_or(|s| s.is_null())
+                && let Some(status) = page.status
+            {
+                answer["status"] = serde_json::json!(status);
+            }
+            let stays = page.keep && api::keeps_page(&answer);
+            let shown = std::mem::take(&mut page.shown);
+            if stays {
+                page.loading = false;
+            } else {
+                pages.remove(&id);
+            }
+            Some((job, shown))
+        });
+        let Some((job, shown)) = ended else {
+            return Task::none();
+        };
+        job.answer(answer);
+        if shown {
+            return self.hide_api_page(Some(id));
+        }
+        Task::none()
+    }
+
+    /// Shows API page `id` over the window so someone can pass its bot
+    /// check. A headless RBz's window appears for as long as that takes.
+    fn show_api_page(&mut self, id: u64) -> Task<Message> {
+        let Some(window) = self.window else {
+            return Task::none();
+        };
+        // Mapping the hidden window crashes winit under X11 (seen with
+        // Xvfb), so a headless RBz only shows bot checks on Windows.
+        if self.headless && !cfg!(windows) {
+            eprintln!("rbz: can't show a bot check from a headless RBz on this system");
+            with_api_page(id, |page| page.shown = false);
+            return Task::none();
+        }
+        self.api_shown += 1;
+        let bounds = Bounds {
+            x: 0.0,
+            y: 0.0,
+            width: f64::from(self.size.width),
+            height: f64::from(self.size.height),
+        };
+        with_api_page(id, |page| {
+            page.page.set_bounds(bounds);
+            page.page.bring_to_front();
+        });
+        eprintln!("rbz: showing an API page for its bot check");
+        let show = if self.headless {
+            window::set_mode(window, window::Mode::Windowed)
+        } else {
+            Task::none()
+        };
+        Task::batch([show, window::gain_focus(window)])
+    }
+
+    /// Moves a page shown for a bot check back out of sight (`id` is `None`
+    /// when the page is already gone), hiding a headless RBz's window again
+    /// once no page needs it.
+    fn hide_api_page(&mut self, id: Option<u64>) -> Task<Message> {
+        if let Some(id) = id {
+            with_api_page(id, |page| page.page.set_bounds(API_PAGE_BOUNDS));
+        }
+        self.api_shown = self.api_shown.saturating_sub(1);
+        match self.window {
+            Some(window) if self.headless && self.api_shown == 0 => {
+                window::set_mode(window, window::Mode::Hidden)
+            }
+            _ => Task::none(),
+        }
     }
 
     /// Opens an out-of-sight page for an API job.
@@ -948,22 +1324,19 @@ impl Browser {
         let Some(window) = self.window else {
             return Task::none();
         };
-        let id = job.id;
-        // Far outside the window, but "visible", so the page renders and
-        // runs its timers at full speed while nobody can see it.
-        let bounds = Bounds {
-            x: -20_000.0,
-            y: 0.0,
-            width: 1280.0,
-            height: 900.0,
+        let Some(url) = job.request.url.clone() else {
+            job.answer(api::error("internal", "no address to open"));
+            return Task::none();
         };
+        let id = job.page;
         window::run(window, move |window| {
             let page = HeadlessPage::new(
                 &Parent(window),
-                &job.request.url,
-                bounds,
+                &url,
+                API_PAGE_BOUNDS,
                 true,
-                &job.request.driver_script(),
+                &job.request.driver_script(job.timeout_ms),
+                job.request.rules,
                 move |text| api::send(api::Call::Page(id, text)),
             )?;
             API_PAGES.with_borrow_mut(|pages| {
@@ -971,9 +1344,14 @@ impl Browser {
                     id,
                     ApiPage {
                         page,
-                        job,
+                        keep: job.keep(),
+                        job: Some(job),
+                        loading: true,
                         attempt: 0,
                         as_body: false,
+                        status: None,
+                        alive: false,
+                        shown: false,
                     },
                 )
             });
@@ -1029,6 +1407,11 @@ impl Browser {
             }
             Message::WindowReady(Some(id)) => {
                 self.window = Some(id);
+                if let Some(port) = self.api_port
+                    && api::enabled()
+                {
+                    api::announce_ready(port);
+                }
                 let waiting = std::mem::take(&mut self.api_waiting);
                 let jobs = Task::batch(waiting.into_iter().map(|job| self.open_api_page(job)));
                 if self.headless {
@@ -1463,17 +1846,28 @@ impl Browser {
             Message::Engine(id, event) => return self.apply(id, event),
             Message::Api(call) => return self.api_call(call),
             Message::ApiPageCreated(id, Err(err)) => {
-                eprintln!("rbz: API page failed: {err}");
-                if let Some(page) = API_PAGES.with_borrow_mut(|pages| pages.remove(&id)) {
-                    page.job
-                        .answer(serde_json::json!({"ok": false, "error": err}));
+                eprintln!("rbz: API page {id} failed: {err}");
+                if let Some(job) = self.api_waiting_for_page(id) {
+                    job.answer(api::error(
+                        "internal",
+                        format!("could not open a page: {err}"),
+                    ));
                 }
             }
             Message::ApiPageCreated(..) => {}
             Message::SetApi(on) => {
                 self.settings.api = on;
                 self.save_settings();
-                api::set_enabled(on, false);
+                match api::set_enabled(on, false) {
+                    Ok(port) if on => {
+                        self.api_port = Some(port);
+                        if self.window.is_some() {
+                            api::announce_ready(port);
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(err) => eprintln!("rbz: API {err}"),
+                }
             }
             Message::CopyApiToken => return iced::clipboard::write(api::token()),
             Message::PumpPlatform => rbz_engine::pump_platform(),
@@ -2690,39 +3084,48 @@ fn address_style(theme: &Theme, status: text_input::Status) -> text_input::Style
 }
 
 /// Runs (or re-runs) an API job's script once its page is ready. With
-/// `unparsed`, the try with that number didn't parse: an expression that
+/// `unparsed`, the run with that number didn't parse: an expression that
 /// failed is tried again as a function body, and a body that failed ends
 /// the job with an error.
 fn run_api_script(id: u64, unparsed: Option<u32>) {
     let failed = API_PAGES.with_borrow_mut(|pages| {
         let page = pages.get_mut(&id)?;
-        if let Some(attempt) = unparsed {
-            if attempt != page.attempt {
-                return None; // an older try, already replaced
+        let job = page.job.clone()?;
+        if let Some(run) = unparsed {
+            if run != page.attempt {
+                return None; // an older run, already replaced
             }
             if page.as_body {
-                return pages.remove(&id);
+                page.job = None;
+                let url = page.page.current_url();
+                if !page.keep {
+                    pages.remove(&id);
+                }
+                return Some((job, url));
             }
             page.as_body = true;
         }
-        match &page.job.request.script {
+        page.attempt += 1;
+        match &job.request.script {
             Some(script) => {
-                page.attempt += 1;
                 page.page
-                    .run_script(&api::user_script(script, page.attempt, page.as_body));
-                page.page.run_script(&api::probe_script(page.attempt));
+                    .run_script(&api::user_script(script, page.attempt, page.as_body))
             }
-            None => page.page.run_script(api::NO_SCRIPT),
+            None => page.page.run_script(&api::no_script(page.attempt)),
         }
+        page.page.run_script(&api::probe_script(page.attempt));
         None
     });
-    if let Some(page) = failed {
-        page.job.answer(serde_json::json!({
-            "ok": false,
-            "error": "the script has a syntax error",
-            "url": page.page.current_url(),
-        }));
+    if let Some((job, url)) = failed {
+        let mut answer = api::error("script", "the script has a syntax error");
+        answer["url"] = serde_json::json!(url);
+        job.answer(answer);
     }
+}
+
+/// Runs `f` on API page `id`, if it is open.
+fn with_api_page<T>(id: u64, f: impl FnOnce(&mut ApiPage) -> T) -> Option<T> {
+    API_PAGES.with_borrow_mut(|pages| pages.get_mut(&id).map(f))
 }
 
 /// Adapts iced's window reference to the sized handle type wry expects.
