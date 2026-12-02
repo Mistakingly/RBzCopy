@@ -458,7 +458,7 @@ Everything else RBz logs goes to stderr. Read (or discard) stdout and stderr so 
 
 **Stopping it:** `POST /shutdown`, or simply exit your program when you used `--parent-pid`.
 
-**Versions.** Tagged versions (`v0.2.0` and so on) are published on the repository's Releases page as `rbz-<version>-windows-x64.exe` and `.zip`, with a `SHA256SUMS.txt`, so you can pin and verify the exact build you bundle. `GET /health` returns the running `version`.
+**Versions.** Tagged versions (`v0.1.0` and so on; made by pushing a tag or with Releases › Draft a new release on GitHub) are published on the repository's Releases page as `rbz-<version>-windows-x64.exe` and `.zip`, with a `SHA256SUMS.txt`, so you can pin and verify the exact build you bundle. `GET /health` returns the running `version`.
 
 **Disconnects.** RBz can't tell when your HTTP client hangs up, so a request you abandon keeps its page until its `timeout_ms`. To stop one early, give it a `request_id` and call `POST /cancel`.
 
