@@ -5,6 +5,7 @@ edition.workspace = true
 
 [dependencies]
 rbz-engine = { path = "../engine" }
+rbz-import = { path = "../import" }
 # Software rendering (tiny-skia) instead of wgpu: a GPU swapchain covers the
 # native webview child window on many Windows GPUs, and the toolbar is cheap to
 # draw on the CPU, which also saves the memory of a GPU context.
@@ -13,6 +14,10 @@ raw-window-handle = "0.6"
 # The local API for scripts: a tiny HTTP server and JSON.
 tiny_http = "0.12"
 serde_json = "1"
+
+[target.'cfg(windows)'.dependencies]
+# The file picker for importing a password CSV file.
+rfd = { version = "0.15", default-features = false }
 
 [build-dependencies]
 winresource = "0.1"

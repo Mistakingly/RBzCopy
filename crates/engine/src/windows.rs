@@ -283,3 +283,61 @@ pub fn bring_to_front(view: &WebView) {
         );
     }
 }
+
+/// Lets WebView2's password manager offer to save passwords and fill in
+/// saved ones (including passwords imported from other browsers).
+pub fn enable_password_saving(view: &WebView) {
+    unsafe {
+        if let Ok(settings) = view
+            .webview()
+            .Settings()
+            .and_then(|s| s.cast::<ICoreWebView2Settings4>())
+        {
+            let _ = settings.SetIsPasswordAutosaveEnabled(true);
+            let _ = settings.SetIsGeneralAutofillEnabled(true);
+        }
+    }
+}
+
+/// Adds `cookies` to the shared cookie jar. Returns how many were taken.
+pub fn add_cookies(view: &WebView, cookies: &[crate::Cookie]) -> usize {
+    use windows::core::HSTRING;
+    let Ok(manager) = (unsafe {
+        view.webview()
+            .cast::<ICoreWebView2_2>()
+            .and_then(|w| w.CookieManager())
+    }) else {
+        return 0;
+    };
+    let mut added = 0;
+    for c in cookies {
+        unsafe {
+            let Ok(cookie) = manager.CreateCookie(
+                &HSTRING::from(&c.name),
+                &HSTRING::from(&c.value),
+                &HSTRING::from(&c.domain),
+                &HSTRING::from(&c.path),
+            ) else {
+                continue;
+            };
+            if let Some(expires) = c.expires {
+                let _ = cookie.SetExpires(expires);
+            }
+            let _ = cookie.SetIsSecure(c.secure);
+            let _ = cookie.SetIsHttpOnly(c.http_only);
+            let same_site = match c.same_site {
+                Some(crate::SameSite::None) => Some(COREWEBVIEW2_COOKIE_SAME_SITE_KIND_NONE),
+                Some(crate::SameSite::Lax) => Some(COREWEBVIEW2_COOKIE_SAME_SITE_KIND_LAX),
+                Some(crate::SameSite::Strict) => Some(COREWEBVIEW2_COOKIE_SAME_SITE_KIND_STRICT),
+                None => None,
+            };
+            if let Some(kind) = same_site {
+                let _ = cookie.SetSameSite(kind);
+            }
+            if manager.AddOrUpdateCookie(&cookie).is_ok() {
+                added += 1;
+            }
+        }
+    }
+    added
+}

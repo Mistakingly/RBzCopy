@@ -127,6 +127,91 @@ jobs:
           Visit "https://leagueoflegends.fandom.com/wiki/Jinx" "fandom"
           Stop-Process $server -Force
 
+  windows-import:
+    # Imports from real Chrome and Firefox profiles made on the runner, then
+    # checks that an imported password is saved into WebView2's password
+    # manager when RBz restarts, and filled in on a sign-in page.
+    needs: windows-exe
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release -p rbz-import --example import_probe
+      - uses: actions/download-artifact@v4
+        with:
+          name: rbz-windows-x64
+      - name: Read real Chrome and Firefox profiles
+        shell: pwsh
+        run: |
+          $chrome = "C:\Program Files\Google\Chrome\Application\chrome.exe"
+          if (Test-Path $chrome) {
+            $data = Join-Path $env:LOCALAPPDATA "Google\Chrome\User Data"
+            foreach ($u in @("https://github.com/", "https://en.wikipedia.org/wiki/Rust_(programming_language)")) {
+              Start-Process $chrome -ArgumentList "--headless=new", "--no-first-run", "--user-data-dir=`"$data`"", "--dump-dom", $u -Wait -RedirectStandardOutput chrome-dom.txt
+            }
+          } else { "Chrome is not installed on this runner" }
+          $firefox = "C:\Program Files\Mozilla Firefox\firefox.exe"
+          if (Test-Path $firefox) {
+            Start-Process $firefox -ArgumentList "-CreateProfile", "ci" -Wait
+            Start-Process $firefox -ArgumentList "-headless", "-P", "ci", "--screenshot", "ff.png", "https://github.com/" -Wait
+          } else { "Firefox is not installed on this runner" }
+          ./target/release/examples/import_probe.exe list
+      - name: Save an imported password into WebView2 and fill it in
+        shell: pwsh
+        run: |
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          New-Item -ItemType Directory -Force login | Out-Null
+          @"
+          <!doctype html><title>Sign in</title>
+          <form action="/done" method="post">
+            <input id="email" name="email" autocomplete="username">
+            <input id="password" name="password" type="password" autocomplete="current-password">
+            <button>Sign in</button>
+          </form>
+          <script>
+          setInterval(function () {
+            var p = document.getElementById('password');
+            var filled = p.value.length > 0 || p.matches(':-webkit-autofill');
+            if (filled && document.title !== 'AUTOFILLED') document.title = 'AUTOFILLED';
+          }, 300);
+          </script>
+          "@ | Out-File -Encoding utf8NoBOM login/login.html
+          $server = Start-Process python -ArgumentList "-m", "http.server", "8766", "--directory", "login" -PassThru
+          $dir = Join-Path $env:APPDATA "RBz"
+          New-Item -ItemType Directory -Force $dir | Out-Null
+          "a`thttp://127.0.0.1:8766/login.html`tSign in" | Out-File -Encoding utf8NoBOM (Join-Path $dir "session.tsv")
+          function Run($seconds) {
+            $p = Start-Process ./rbz.exe -PassThru -RedirectStandardError rbz-err.txt
+            Start-Sleep $seconds
+            $p.Refresh(); Write-Host "window title: $($p.MainWindowTitle)"
+            $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+            $bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height
+            [System.Drawing.Graphics]::FromImage($bmp).CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
+            $null = $p.CloseMainWindow(); Start-Sleep 5
+            if (-not $p.HasExited) { Stop-Process $p -Force }
+            Get-Process msedgewebview2 -ErrorAction SilentlyContinue | Stop-Process -Force
+            Start-Sleep 2
+            Get-Content rbz-err.txt | Write-Host
+            $bmp
+          }
+          # The first run sets up the WebView2 profile and its password store.
+          $null = Run 15
+          ./target/release/examples/import_probe.exe stage (Join-Path $dir "pending-logins.bin") "http://127.0.0.1:8766" "http://127.0.0.1:8766/login.html"
+          $bmp = Run 25
+          $small = New-Object System.Drawing.Bitmap $bmp, 800, ([int](800 * $bmp.Height / $bmp.Width))
+          $ms = New-Object System.IO.MemoryStream
+          $small.Save($ms, [System.Drawing.Imaging.ImageFormat]::Png)
+          "SCREENSHOT-login-BEGIN"
+          [Convert]::ToBase64String($ms.ToArray())
+          "SCREENSHOT-login-END"
+          Stop-Process $server -Force
+          $left = Test-Path (Join-Path $dir "pending-logins.bin")
+          "pending file left behind: $left"
+          $saved = ./target/release/examples/import_probe.exe saved (Join-Path $env:LOCALAPPDATA "RBz\Profile\EBWebView")
+          $saved
+          if ($left -or -not ($saved -match "ci@example.com")) { exit 1 }
+
   windows-smoke:
     # Launches the browser on a Windows runner and screenshots it, to catch
     # problems that only show up when the window is actually on screen.
