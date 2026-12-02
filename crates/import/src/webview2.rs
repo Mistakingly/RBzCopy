@@ -265,7 +265,7 @@ mod tests {
             username_field: "email".into(),
             password_field: "pass".into(),
             username: user.into(),
-            password: "pw".into(),
+            password: SECRET.into(),
             created: 1_700_000_000,
         }
     }
@@ -287,6 +287,8 @@ mod tests {
         actor_login_approved INTEGER NOT NULL DEFAULT 0,
         UNIQUE (origin_url, username_element, username_value, password_element, signon_realm));";
 
+    const SECRET: &str = "not-on-disk-in-plain-text";
+
     #[test]
     fn stages_and_saves_logins() {
         let tmp = TempDir::new().unwrap();
@@ -306,11 +308,13 @@ mod tests {
             2
         );
         assert_eq!(pending_count(&pending), 2);
+        // The password is encrypted on disk. (A two-letter password could
+        // turn up in random ciphertext by chance; this one can't.)
         assert!(
             !std::fs::read(&pending)
                 .unwrap()
-                .windows(2)
-                .any(|w| w == b"pw")
+                .windows(SECRET.len())
+                .any(|w| w == SECRET.as_bytes())
         );
 
         assert_eq!(apply_pending(&pending, &user_data).unwrap(), 2);
@@ -326,7 +330,7 @@ mod tests {
         assert_eq!(locked, 0);
         assert_eq!(logins.len(), 2);
         assert_eq!(logins[0].url, "https://site.example/login");
-        assert_eq!(logins[0].password, "pw");
+        assert_eq!(logins[0].password, SECRET);
         let realm: String = db
             .query_row("SELECT signon_realm FROM logins LIMIT 1", [], |r| r.get(0))
             .unwrap();
