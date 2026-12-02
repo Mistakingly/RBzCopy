@@ -268,6 +268,8 @@ const DRIVER_SCRIPT: &str = r#"
   if (window.top !== window) return;
   var cfg = __CONFIG__;
   function post(msg) { window.ipc.postMessage('rbz-api:' + JSON.stringify(msg)); }
+  // The engine's own error page (DNS, refused, TLS...): nothing to scrape.
+  if (/^chrome-error:/.test(location.href)) { post({ t: 'errorpage' }); return; }
   post({ t: 'alive' });
   // The page is out of sight; make it behave as if it were in front, and
   // never block on a dialog.
@@ -834,7 +836,11 @@ fn run_in_new(request: Request, deadline: Instant) -> Value {
     let mut value = wait(&rx, deadline, total_ms);
     // The engine swaps an address it refuses to load (such as a blocked
     // port) for a blank page.
-    if value.get("url").and_then(Value::as_str) == Some("about:blank") {
+    if value
+        .get("url")
+        .and_then(Value::as_str)
+        .is_some_and(|u| u == "about:blank" || u.starts_with("chrome-error:"))
+    {
         value = error(
             "navigation",
             "the page did not load (the engine refused the address)",

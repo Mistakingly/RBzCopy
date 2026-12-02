@@ -1151,6 +1151,14 @@ impl Browser {
                     }
                 }
             }
+            // The engine shows its own error page. The failed navigation
+            // usually says why first; if not, end the job shortly.
+            "errorpage" => {
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(500));
+                    api::send(api::Call::Page(id, r#"{"t":"navcheck"}"#.into()));
+                });
+            }
             "navcheck" => {
                 let dead = with_api_page(id, |page| page.loading && !page.alive);
                 if let Some(true) = dead {
@@ -1158,8 +1166,8 @@ impl Browser {
                     let mut answer = api::error(
                         "navigation",
                         format!(
-                            "the site answered HTTP {} without a page",
-                            status.unwrap_or(0)
+                            "could not load the page{}",
+                            status.map_or(String::new(), |s| format!(" (HTTP {s})"))
                         ),
                     );
                     answer["status"] = serde_json::json!(status);
