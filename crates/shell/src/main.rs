@@ -12,6 +12,10 @@ mod bookmarks;
 mod favicon;
 mod history;
 mod icons;
+#[cfg(feature = "importer")]
+mod import;
+#[cfg(not(feature = "importer"))]
+#[path = "import_off.rs"]
 mod import;
 mod omnibox;
 mod session;
@@ -1109,10 +1113,22 @@ impl Browser {
                 with_api_page(id, |page| page.alive = true);
             }
             "navstart" => {
-                with_api_page(id, |page| {
+                // A script running in the page dies with its document, so
+                // its answer would never come.
+                let interrupted = with_api_page(id, |page| {
                     page.alive = false;
                     page.status = None;
+                    !page.loading && page.job.is_some()
                 });
+                if interrupted == Some(true) {
+                    return self.end_api_page(
+                        id,
+                        api::error(
+                            "navigation",
+                            "the page navigated away while the script ran (the site may have reloaded or shown a bot check)",
+                        ),
+                    );
+                }
             }
             "navdone" => {
                 let ok = message.get("ok").and_then(|v| v.as_bool()).unwrap_or(true);
@@ -2634,6 +2650,16 @@ impl Browser {
                 .on_press(message)
                 .style(|_, status| pin_style(false, status))
         };
+        // Builds without the importer have no button for it.
+        let import_button: Element<'_, Message> = if import::AVAILABLE {
+            action(
+                "Import from another browser",
+                Message::Import(import::Msg::Open),
+            )
+            .into()
+        } else {
+            column![].into()
+        };
         let content = column![
             text("Settings").size(15),
             heading("Search engine"),
@@ -2664,10 +2690,7 @@ impl Browser {
             ),
             action("Copy API token", Message::CopyApiToken),
             heading("Data"),
-            action(
-                "Import from another browser",
-                Message::Import(import::Msg::Open)
-            ),
+            import_button,
             action("Reset zoom on all sites", Message::ResetAllZoom),
             action("Clear history", Message::ClearHistory),
             text(format!("RBz {}", env!("CARGO_PKG_VERSION")))

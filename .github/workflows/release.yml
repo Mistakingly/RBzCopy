@@ -35,14 +35,21 @@ jobs:
           if ("v$version" -ne $env:TAG) {
             "Tag $env:TAG does not match the version in Cargo.toml ($version)"; exit 1
           }
+      - name: Build without the importer (for programs that ship RBz for its API)
+        shell: pwsh
+        run: |
+          cargo build --release -p rbz --no-default-features
+          New-Item -ItemType Directory dist, api | Out-Null
+          Copy-Item target/release/rbz.exe api/rbz.exe
       - run: cargo build --release -p rbz
       - name: Package
         shell: pwsh
         run: |
-          New-Item -ItemType Directory dist | Out-Null
           $name = "rbz-$env:TAG-windows-x64"
           Copy-Item target/release/rbz.exe "dist/$name.exe"
           Compress-Archive -Path target/release/rbz.exe -DestinationPath "dist/$name.zip"
+          Copy-Item api/rbz.exe "dist/$name-api.exe"
+          Compress-Archive -Path api/rbz.exe -DestinationPath "dist/$name-api.zip"
           Get-ChildItem dist | ForEach-Object {
             "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower())  $($_.Name)"
           } | Out-File -Encoding ascii dist/SHA256SUMS.txt
