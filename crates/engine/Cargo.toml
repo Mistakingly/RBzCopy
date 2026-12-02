@@ -12,6 +12,8 @@ adblock = { version = "0.13", default-features = false, features = ["embedded-do
 
 [target.'cfg(target_os = "linux")'.dependencies]
 gtk = "0.19"
+# The same version wry uses, for headless pages' navigation events.
+webkit2gtk = { version = "3", features = ["v2_38"] }
 
 [target.'cfg(windows)'.dependencies]
 webview2-com = "0.39"

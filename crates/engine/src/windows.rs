@@ -1,13 +1,14 @@
 //! WebView2-specific features: blocking ad and tracker requests, and telling
 //! WebView2 when a tab is in the background so it can trim its memory.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use webview2_com::Microsoft::Web::WebView2::Win32::*;
 
 use webview2_com::{
     CapturePreviewCompletedHandler, FrameChildFrameCreatedEventHandler, FrameCreatedEventHandler,
-    FrameNavigationStartingEventHandler, SourceChangedEventHandler, TrySuspendCompletedHandler,
+    FrameNavigationStartingEventHandler, NavigationCompletedEventHandler,
+    NavigationStartingEventHandler, SourceChangedEventHandler, TrySuspendCompletedHandler,
     WebResourceRequestedEventHandler, take_pwstr,
 };
 use windows::Win32::Foundation::HGLOBAL;
@@ -16,8 +17,28 @@ use windows::Win32::System::Com::{IStream, STATFLAG_NONAME, STREAM_SEEK_SET};
 use windows::core::{Interface, PWSTR, w};
 use wry::{MemoryUsageLevel, WebView, WebViewExtWindows};
 
+use crate::RequestRules;
+
+/// Per-page request rules, shared with the page's filter handlers. `None`
+/// means a normal tab: the ad blocker as the settings say, nothing else.
+type Rules = Option<Rc<Cell<RequestRules>>>;
+
 /// Routes every sub-resource request of `view` through the ad blocker.
 pub fn install_request_filter(view: &WebView) -> windows::core::Result<()> {
+    install_filter(view, None)
+}
+
+/// Like [`install_request_filter`], but `rules` (which the caller can change
+/// at any time) also decide which kinds of resources are refused and whether
+/// ads are blocked.
+pub fn install_request_filter_with(
+    view: &WebView,
+    rules: Rc<Cell<RequestRules>>,
+) -> windows::core::Result<()> {
+    install_filter(view, Some(rules))
+}
+
+fn install_filter(view: &WebView, rules: Rules) -> windows::core::Result<()> {
     let webview = view.webview();
     let environment = view.environment();
     unsafe {
@@ -37,23 +58,33 @@ pub fn install_request_filter(view: &WebView) -> windows::core::Result<()> {
                 .AddWebResourceRequestedFilter(w!("*"), COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL)?,
         }
 
+        let request_rules = rules.clone();
         let handler = WebResourceRequestedEventHandler::create(Box::new(move |sender, args| {
             let (Some(sender), Some(args)) = (sender, args) else {
                 return Ok(());
             };
-            filter_request(&environment, &sender, &args)
+            filter_request(&environment, &sender, &args, &request_rules)
         }));
         let mut token = 0i64;
         webview.add_WebResourceRequested(&handler, &mut token)?;
     }
-    install_frame_filter(&webview)?;
+    install_frame_filter(&webview, rules)?;
     Ok(())
+}
+
+/// The ad blocker to use under `rules`, if any.
+fn blocker_for(rules: &Rules) -> Option<&'static crate::blocker::Blocker> {
+    match rules.as_ref().and_then(|r| r.get().ads) {
+        None => crate::blocker::get(),
+        Some(true) => crate::blocker::loaded(),
+        Some(false) => None,
+    }
 }
 
 /// Stops iframes from loading ad and tracker pages (doubleclick, pubmatic
 /// and the like). Each such iframe would otherwise load a whole page of ad
 /// scripts and, with site isolation, get a WebView2 process of its own.
-fn install_frame_filter(webview: &ICoreWebView2) -> windows::core::Result<()> {
+fn install_frame_filter(webview: &ICoreWebView2, rules: Rules) -> windows::core::Result<()> {
     let Ok(webview4) = webview.cast::<ICoreWebView2_4>() else {
         return Ok(()); // runtime too old for frame events
     };
@@ -76,7 +107,7 @@ fn install_frame_filter(webview: &ICoreWebView2) -> windows::core::Result<()> {
 
         let handler = FrameCreatedEventHandler::create(Box::new(move |_, args| {
             if let Some(args) = args {
-                watch_frame(&args.Frame()?, &page);
+                watch_frame(&args.Frame()?, &page, &rules);
             }
             Ok(())
         }));
@@ -87,14 +118,15 @@ fn install_frame_filter(webview: &ICoreWebView2) -> windows::core::Result<()> {
 
 /// Cancels `frame`'s navigations to blocked addresses, and does the same for
 /// the iframes inside it.
-fn watch_frame(frame: &ICoreWebView2Frame, page: &Rc<RefCell<String>>) {
+fn watch_frame(frame: &ICoreWebView2Frame, page: &Rc<RefCell<String>>, rules: &Rules) {
     unsafe {
         let mut token = 0i64;
         if let Ok(frame2) = frame.cast::<ICoreWebView2Frame2>() {
             let page_url = Rc::clone(page);
+            let frame_rules = rules.clone();
             let handler = FrameNavigationStartingEventHandler::create(Box::new(move |_, args| {
                 let Some(args) = args else { return Ok(()) };
-                let Some(blocker) = crate::blocker::get() else {
+                let Some(blocker) = blocker_for(&frame_rules) else {
                     return Ok(());
                 };
                 let mut uri = PWSTR::null();
@@ -112,9 +144,10 @@ fn watch_frame(frame: &ICoreWebView2Frame, page: &Rc<RefCell<String>>) {
         }
         if let Ok(frame7) = frame.cast::<ICoreWebView2Frame7>() {
             let page_url = Rc::clone(page);
+            let child_rules = rules.clone();
             let handler = FrameChildFrameCreatedEventHandler::create(Box::new(move |_, args| {
                 if let Some(args) = args {
-                    watch_frame(&args.Frame()?, &page_url);
+                    watch_frame(&args.Frame()?, &page_url, &child_rules);
                 }
                 Ok(())
             }));
@@ -123,11 +156,13 @@ fn watch_frame(frame: &ICoreWebView2Frame, page: &Rc<RefCell<String>>) {
     }
 }
 
-/// Answers `args` with an empty 403 when its request is an ad or tracker.
+/// Answers `args` with an empty 403 when its request is an ad or tracker,
+/// or a kind of resource the page's `rules` refuse.
 fn filter_request(
     environment: &ICoreWebView2Environment,
     sender: &ICoreWebView2,
     args: &ICoreWebView2WebResourceRequestedEventArgs,
+    rules: &Rules,
 ) -> windows::core::Result<()> {
     unsafe {
         let request = args.Request()?;
@@ -136,11 +171,22 @@ fn filter_request(
         let uri = take_pwstr(uri);
         let mut context = COREWEBVIEW2_WEB_RESOURCE_CONTEXT_OTHER;
         args.ResourceContext(&mut context)?;
+        let refuse = || -> windows::core::Result<()> {
+            let response =
+                environment.CreateWebResourceResponse(None, 403, w!("Blocked"), w!(""))?;
+            args.SetResponse(&response)
+        };
+        if let Some(rules) = rules
+            && uri.starts_with("http")
+            && rules.get().refuses(request_type(context))
+        {
+            return refuse();
+        }
         // Never block the page itself, only what it loads.
         if !FILTERED.contains(&context) || !uri.starts_with("http") {
             return Ok(());
         }
-        let Some(blocker) = crate::blocker::get() else {
+        let Some(blocker) = blocker_for(rules) else {
             return Ok(());
         };
         let mut source = PWSTR::null();
@@ -148,12 +194,72 @@ fn filter_request(
         let source = take_pwstr(source);
         if blocker.should_block(&uri, &source, request_type(context)) {
             crate::blocker::note_blocked(&uri);
-            let response =
-                environment.CreateWebResourceResponse(None, 403, w!("Blocked"), w!(""))?;
-            args.SetResponse(&response)?;
+            refuse()?;
         }
     }
     Ok(())
+}
+
+/// Reports the page's own navigations (not its iframes') to `report` as JSON
+/// text: `{"t":"navstart"}` when one starts, and `{"t":"navdone","ok":..,
+/// "status":..,"error":..}` when it ends, with the main document's HTTP
+/// status (0 when no response came) and WebView2's error name.
+pub fn watch_navigation(view: &WebView, report: Rc<dyn Fn(String)>) -> windows::core::Result<()> {
+    let webview = view.webview();
+    unsafe {
+        let mut token = 0i64;
+        let started = Rc::clone(&report);
+        let handler = NavigationStartingEventHandler::create(Box::new(move |_, _| {
+            started(r#"{"t":"navstart"}"#.to_string());
+            Ok(())
+        }));
+        webview.add_NavigationStarting(&handler, &mut token)?;
+
+        let handler = NavigationCompletedEventHandler::create(Box::new(move |_, args| {
+            let Some(args) = args else { return Ok(()) };
+            let mut ok = windows::core::BOOL(0);
+            args.IsSuccess(&mut ok)?;
+            let mut error = COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN;
+            args.WebErrorStatus(&mut error)?;
+            let mut status = 0i32;
+            if let Ok(args2) = args.cast::<ICoreWebView2NavigationCompletedEventArgs2>() {
+                let _ = args2.HttpStatusCode(&mut status);
+            }
+            report(format!(
+                r#"{{"t":"navdone","ok":{},"status":{},"error":{}}}"#,
+                ok.as_bool(),
+                status,
+                crate::js_string(web_error_name(error))
+            ));
+            Ok(())
+        }));
+        webview.add_NavigationCompleted(&handler, &mut token)?;
+    }
+    Ok(())
+}
+
+fn web_error_name(status: COREWEBVIEW2_WEB_ERROR_STATUS) -> &'static str {
+    match status {
+        COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_COMMON_NAME_IS_INCORRECT
+        | COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_EXPIRED
+        | COREWEBVIEW2_WEB_ERROR_STATUS_CLIENT_CERTIFICATE_CONTAINS_ERRORS
+        | COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_REVOKED
+        | COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_IS_INVALID => "certificate error",
+        COREWEBVIEW2_WEB_ERROR_STATUS_SERVER_UNREACHABLE => "server unreachable",
+        COREWEBVIEW2_WEB_ERROR_STATUS_TIMEOUT => "connection timed out",
+        COREWEBVIEW2_WEB_ERROR_STATUS_ERROR_HTTP_INVALID_SERVER_RESPONSE => {
+            "invalid server response"
+        }
+        COREWEBVIEW2_WEB_ERROR_STATUS_CONNECTION_ABORTED => "connection aborted",
+        COREWEBVIEW2_WEB_ERROR_STATUS_CONNECTION_RESET => "connection reset",
+        COREWEBVIEW2_WEB_ERROR_STATUS_DISCONNECTED => "disconnected",
+        COREWEBVIEW2_WEB_ERROR_STATUS_CANNOT_CONNECT => "cannot connect",
+        COREWEBVIEW2_WEB_ERROR_STATUS_HOST_NAME_NOT_RESOLVED => "host name not resolved",
+        COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED => "canceled",
+        COREWEBVIEW2_WEB_ERROR_STATUS_REDIRECT_FAILED => "redirect failed",
+        COREWEBVIEW2_WEB_ERROR_STATUS_UNEXPECTED_ERROR => "unexpected error",
+        _ => "unknown",
+    }
 }
 
 /// The kinds of requests ads and trackers use. Pages themselves and

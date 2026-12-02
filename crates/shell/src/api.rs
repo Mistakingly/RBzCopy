@@ -6,32 +6,42 @@
 //! thread; the pages live on the UI thread (webviews are not `Send`), so the
 //! two talk through [`Call`] messages. A page is created per request, shares
 //! the browser's profile and WebView2 processes, and is destroyed as soon as
-//! its result is sent.
+//! its result is sent, unless the request asks to keep it (`keep`), in which
+//! case later requests can run scripts in it by name (`page`).
 
 use std::collections::HashMap;
+use std::io::Write as _;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
 use iced::futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use iced::futures::{Stream, StreamExt};
+use rbz_engine::RequestRules;
 use serde_json::{Value, json};
 
 pub const DEFAULT_PORT: u16 = 9223;
-/// Pages loading at the same time; more requests wait their turn, so a
-/// script that fires many requests can't fill the memory.
-const MAX_PAGES: usize = 4;
+/// Pages open at the same time (kept pages count too); more requests wait
+/// their turn, so a script that fires many requests can't fill the memory.
+/// `--max-pages N` or RBZ_MAX_PAGES changes it.
+const DEFAULT_MAX_PAGES: usize = 4;
 const DEFAULT_TIMEOUT_MS: u64 = 30_000;
 const MAX_TIMEOUT_MS: u64 = 300_000;
+/// How long a kept page lives without requests, unless `keep_ms` says.
+const DEFAULT_KEEP_MS: u64 = 60_000;
+const MAX_KEEP_MS: u64 = 30 * 60_000;
 
 /// A message between the API thread and the UI thread.
 #[derive(Debug, Clone)]
 pub enum Call {
-    /// Open a page for this job.
+    /// Open a new page (with the id `job.page`) for this job.
     Open(Arc<Job>),
+    /// Run this job's script in the kept page `job.page`, without loading
+    /// anything.
+    Run(Arc<Job>),
     /// A page's script reported something (JSON text).
     Page(u64, String),
-    /// Give up on a job: its page is destroyed.
+    /// Destroy a page; a job still running in it ends as canceled.
     Close(u64),
     /// Quit the app (headless mode only).
     Quit,
@@ -40,8 +50,12 @@ pub enum Call {
 /// One scrape request.
 #[derive(Debug)]
 pub struct Job {
-    pub id: u64,
+    /// The page the job runs in.
+    pub page: u64,
     pub request: Request,
+    /// How long the page may take, from when it is opened (the request's
+    /// timeout minus the time spent waiting for a free page).
+    pub timeout_ms: u64,
     reply: Mutex<Option<mpsc::Sender<Value>>>,
 }
 
@@ -52,12 +66,36 @@ impl Job {
             let _ = tx.send(value);
         }
     }
+
+    /// Whether the page should stay open once this job is done.
+    pub fn keep(&self) -> bool {
+        self.request.keep.is_some() || self.request.page.is_some()
+    }
 }
 
-/// What a script asks for. See the README for the meaning of each field.
+/// An error answer with a machine-readable `code` (see docs/API.md).
+pub fn error(code: &str, message: impl Into<String>) -> Value {
+    json!({"ok": false, "code": code, "error": message.into()})
+}
+
+/// Whether a page that was asked to stay open still should after this
+/// answer: yes when it loaded and only the user's script failed.
+pub fn keeps_page(answer: &Value) -> bool {
+    answer.get("ok") == Some(&Value::Bool(true))
+        || answer.get("code").and_then(Value::as_str) == Some("script")
+}
+
+/// What a script asks for. See docs/API.md for the meaning of each field.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Request {
-    pub url: String,
+    /// The page to open; `None` when running in a kept page.
+    pub url: Option<String>,
+    /// A kept page to run the script in, instead of opening `url`.
+    pub page: Option<String>,
+    /// Keep the page opened for `url` under this name.
+    pub keep: Option<String>,
+    /// Close a kept page after this long without requests.
+    pub keep_ms: Option<u64>,
     pub script: Option<String>,
     pub wait_until: WaitUntil,
     pub wait_for: Option<String>,
@@ -65,6 +103,13 @@ pub struct Request {
     pub timeout_ms: u64,
     pub html: bool,
     pub text: bool,
+    /// A name the caller picks, for `POST /cancel`.
+    pub request_id: Option<String>,
+    /// Show the page in a window when it hits a bot check, so someone can
+    /// pass it, instead of failing.
+    pub show_bot_check: bool,
+    /// Resource kinds to refuse and whether to block ads.
+    pub rules: RequestRules,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,6 +117,15 @@ pub enum WaitUntil {
     DomContentLoaded,
     Load,
     NetworkIdle,
+}
+
+/// Names for kept pages and request ids: short and plain.
+fn valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
 }
 
 impl Request {
@@ -85,8 +139,33 @@ impl Request {
         };
         let num = |name: &str| value.get(name).and_then(Value::as_u64);
         let flag = |name: &str| value.get(name).and_then(Value::as_bool).unwrap_or(false);
-        let url = str_field("url").ok_or("\"url\" is required")?;
-        if !(url.starts_with("http://") || url.starts_with("https://")) {
+        let name_field = |name: &str| -> Result<Option<String>, String> {
+            match str_field(name) {
+                Some(n) if !valid_name(&n) => Err(format!(
+                    "\"{name}\" must be 1-64 letters, digits, '-', '_', '.' or ':'"
+                )),
+                other => Ok(other),
+            }
+        };
+        let url = str_field("url");
+        let page = name_field("page")?;
+        let keep = name_field("keep")?;
+        match (&url, &page) {
+            (None, None) => return Err("\"url\" (or \"page\", a kept page) is required".into()),
+            (Some(_), Some(_)) => {
+                return Err(
+                    "give either \"url\" (open a page) or \"page\" (use a kept page), not both"
+                        .into(),
+                );
+            }
+            (None, Some(_)) if keep.is_some() => {
+                return Err("\"keep\" goes with \"url\"; a \"page\" is already kept".into());
+            }
+            _ => {}
+        }
+        if let Some(url) = &url
+            && !(url.starts_with("http://") || url.starts_with("https://"))
+        {
             return Err("\"url\" must start with http:// or https://".into());
         }
         let wait_until = match str_field("wait_until").as_deref() {
@@ -99,8 +178,43 @@ impl Request {
                 ));
             }
         };
+        let show_bot_check = match str_field("on_bot_check").as_deref() {
+            None | Some("fail") => false,
+            Some("show") => true,
+            Some(other) => {
+                return Err(format!(
+                    "unknown on_bot_check \"{other}\" (use fail or show)"
+                ));
+            }
+        };
+        let mut rules = RequestRules {
+            ads: value.get("block_ads").and_then(Value::as_bool),
+            ..RequestRules::default()
+        };
+        match value.get("block") {
+            None | Some(Value::Null) => {}
+            Some(Value::Array(kinds)) => {
+                for kind in kinds {
+                    match kind.as_str() {
+                        Some("image" | "images") => rules.images = true,
+                        Some("media") => rules.media = true,
+                        Some("font" | "fonts") => rules.fonts = true,
+                        Some("stylesheet" | "stylesheets") => rules.stylesheets = true,
+                        _ => {
+                            return Err(format!(
+                                "unknown block kind {kind} (use image, media, font or stylesheet)"
+                            ));
+                        }
+                    }
+                }
+            }
+            Some(_) => return Err("\"block\" must be a list, like [\"image\", \"font\"]".into()),
+        }
         Ok(Self {
             url,
+            page,
+            keep,
+            keep_ms: num("keep_ms").map(|ms| ms.clamp(1_000, MAX_KEEP_MS)),
             script: str_field("script"),
             wait_until,
             wait_for: str_field("wait_for"),
@@ -110,12 +224,16 @@ impl Request {
                 .clamp(1_000, MAX_TIMEOUT_MS),
             html: flag("html"),
             text: flag("text"),
+            request_id: name_field("request_id")?,
+            show_bot_check,
+            rules,
         })
     }
 
     /// The script that drives the page: it runs at the start of every
     /// document the page loads, waits as asked, then says it is ready.
-    pub fn driver_script(&self) -> String {
+    /// `timeout_ms` is how long the page has left.
+    pub fn driver_script(&self, timeout_ms: u64) -> String {
         let config = json!({
             "waitUntil": match self.wait_until {
                 WaitUntil::DomContentLoaded => "domcontentloaded",
@@ -124,20 +242,33 @@ impl Request {
             },
             "waitFor": self.wait_for,
             "waitMs": self.wait_ms,
-            "timeout": self.timeout_ms,
+            "timeout": timeout_ms,
             "html": self.html,
             "text": self.text,
+            "showBotCheck": self.show_bot_check,
         });
         DRIVER_SCRIPT.replace("__CONFIG__", &config.to_string())
     }
+
+    /// Whether the page's text and HTML go into the answer: a run in a
+    /// kept page uses its own request's flags, not the opening request's.
+    pub fn output_flags(&self) -> String {
+        format!(
+            "window.rbz && (window.rbz.__out = {{ html: {}, text: {} }});",
+            self.html, self.text
+        )
+    }
 }
 
-/// Runs inside the page before any of its own scripts.
+/// Runs inside the page before any of its own scripts. Every answer it
+/// sends carries `run`: 0 for the page's own load, else the number of the
+/// script run, so RBz can ignore answers from runs it gave up on.
 const DRIVER_SCRIPT: &str = r#"
 (function () {
   if (window.top !== window) return;
   var cfg = __CONFIG__;
   function post(msg) { window.ipc.postMessage('rbz-api:' + JSON.stringify(msg)); }
+  post({ t: 'alive' });
   // The page is out of sight; make it behave as if it were in front, and
   // never block on a dialog.
   try {
@@ -173,6 +304,7 @@ const DRIVER_SCRIPT: &str = r#"
     new PerformanceObserver(function () { last = Date.now(); }).observe({ type: 'resource', buffered: true });
   } catch (e) {}
 
+  function fail(code, message) { var e = new Error(message); e.rbzCode = code; return e; }
   function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
   function waitFor(selector, ms) {
     var end = Date.now() + (ms || cfg.timeout);
@@ -180,7 +312,7 @@ const DRIVER_SCRIPT: &str = r#"
       (function poll() {
         var el = document.querySelector(selector);
         if (el) return resolve(el);
-        if (Date.now() > end) return reject(new Error('timed out waiting for ' + selector));
+        if (Date.now() > end) return reject(fail('wait_for', 'timed out waiting for ' + selector));
         setTimeout(poll, 100);
       })();
     });
@@ -208,30 +340,38 @@ const DRIVER_SCRIPT: &str = r#"
     }
     try { return JSON.parse(JSON.stringify(v)); } catch (e) { return String(v); }
   }
+  // The main document's HTTP status, where the engine tells it.
+  function status() {
+    try {
+      var nav = performance.getEntriesByType('navigation')[0];
+      if (nav && nav.responseStatus) return nav.responseStatus;
+    } catch (e) {}
+    return null;
+  }
   function page(msg) {
+    var out = window.rbz.__out || cfg;
     msg.url = location.href;
     msg.title = document.title;
-    if (cfg.html) msg.html = document.documentElement ? document.documentElement.outerHTML : '';
-    if (cfg.text) msg.text = document.body ? document.body.innerText : '';
+    msg.status = status();
+    if (out.html) msg.html = document.documentElement ? document.documentElement.outerHTML : '';
+    if (out.text) msg.text = document.body ? document.body.innerText : '';
     return msg;
   }
+  function failed(run, e, code) {
+    return page({ t: 'done', run: run, ok: false, code: (e && e.rbzCode) || code, error: String((e && e.message) || e) });
+  }
 
-  var finished = false;
   window.rbz = {
     sleep: sleep,
     waitFor: waitFor,
     idle: idle,
     // Called by the user's script, which RBz injects once the page is ready.
     __start: function (id) { window.rbz.__started = id; },
-    __finish: function (promise) {
+    __finish: function (run, promise) {
       Promise.resolve(promise).then(function (v) {
-        if (finished) return;
-        finished = true;
-        post(page({ t: 'done', ok: true, result: toJson(v) }));
+        post(page({ t: 'done', run: run, ok: true, result: toJson(v) }));
       }, function (e) {
-        if (finished) return;
-        finished = true;
-        post(page({ t: 'done', ok: false, error: String((e && e.message) || e) }));
+        post(failed(run, e, 'script'));
       });
     },
   };
@@ -240,10 +380,16 @@ const DRIVER_SCRIPT: &str = r#"
   // page by themselves; wait for that instead of scraping the check.
   function botCheckPassed() {
     var end = Date.now() + Math.max(500, cfg.timeout - 1000);
+    var told = false;
     return new Promise(function (resolve, reject) {
       (function poll() {
         if (!/^(just a moment|checking your browser|attention required)/i.test(document.title)) return resolve();
-        if (Date.now() > end) return reject(new Error('stuck on the site\'s bot check; open the site once in RBz and pass it there, then try again'));
+        if (!told) { told = true; post({ t: 'botcheck' }); }
+        if (Date.now() > end) {
+          return reject(fail('bot_check', cfg.showBotCheck
+            ? 'the site\'s bot check was not passed in time'
+            : 'stuck on the site\'s bot check; pass it once in RBz with the same profile, or ask with "on_bot_check": "show"'));
+        }
         setTimeout(poll, 250);
       })();
     });
@@ -258,8 +404,7 @@ const DRIVER_SCRIPT: &str = r#"
     .then(function () { if (cfg.waitFor) return waitFor(cfg.waitFor, Math.max(500, cfg.timeout - 1000)); })
     .then(function () { if (cfg.waitMs) return sleep(cfg.waitMs); })
     .then(function () { post({ t: 'ready' }); }, function (e) {
-      finished = true;
-      post(page({ t: 'done', ok: false, error: String((e && e.message) || e) }));
+      post(failed(0, e, 'wait_for'));
     });
 })();
 "#;
@@ -268,25 +413,29 @@ const DRIVER_SCRIPT: &str = r#"
 /// false treats the script as an expression (`document.title`), true as a
 /// function body (`const x = ...; return x`). A wrapper that doesn't parse
 /// never calls `__start`, which [`probe_script`] notices.
-pub fn user_script(script: &str, attempt: u32, as_body: bool) -> String {
+pub fn user_script(script: &str, run: u32, as_body: bool) -> String {
     let inner = if as_body {
         format!("(async function () {{\n{script}\n}}).call(window)")
     } else {
         format!("(async function () {{ return (\n{script}\n); }}).call(window)")
     };
-    format!("window.rbz.__start({attempt}); window.rbz.__finish({inner});")
-}
-
-/// Runs right after [`user_script`]: tells RBz if that script failed to parse.
-pub fn probe_script(attempt: u32) -> String {
-    format!(
-        "if (!window.rbz || window.rbz.__started !== {attempt}) \
-         window.ipc.postMessage('rbz-api:' + JSON.stringify({{ t: 'unparsed', attempt: {attempt} }}));"
-    )
+    format!("window.rbz.__start({run}); window.rbz.__finish({run}, {inner});")
 }
 
 /// Runs when there is no script: reports the page as it is.
-pub const NO_SCRIPT: &str = "window.rbz.__finish(null);";
+pub fn no_script(run: u32) -> String {
+    format!("window.rbz.__start({run}); window.rbz.__finish({run}, null);")
+}
+
+/// Runs right after [`user_script`]: tells RBz if that script failed to
+/// parse, or if the page has no driver (it navigated somewhere RBz can't
+/// script, such as an error page).
+pub fn probe_script(run: u32) -> String {
+    format!(
+        "(function () {{ var t = !window.rbz ? 'nodriver' : window.rbz.__started !== {run} ? 'unparsed' : null; \
+         if (t) window.ipc.postMessage('rbz-api:' + JSON.stringify({{ t: t, run: {run} }})); }})();"
+    )
+}
 
 // ---------------------------------------------------------------------------
 // The channel from the API thread (and page callbacks) to the UI.
@@ -323,35 +472,66 @@ pub fn calls() -> impl Stream<Item = Call> {
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static HEADLESS: AtomicBool = AtomicBool::new(false);
+/// Set once the window exists and jobs can run.
+static READY: AtomicBool = AtomicBool::new(false);
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
-/// Turns the API on or off. The server thread starts the first time it is
-/// turned on and then stays, answering 503 while off.
-pub fn set_enabled(on: bool, headless: bool) {
+/// Turns the API on or off. The server starts listening the first time it
+/// is turned on and then stays, answering 503 while off. Returns the port it
+/// listens on, or why it can't listen.
+pub fn set_enabled(on: bool, headless: bool) -> Result<u16, String> {
     ENABLED.store(on, Ordering::SeqCst);
     HEADLESS.store(headless, Ordering::SeqCst);
-    if on {
-        static STARTED: OnceLock<()> = OnceLock::new();
-        STARTED.get_or_init(|| {
-            std::thread::spawn(serve);
-        });
+    static LISTENING: OnceLock<Result<u16, String>> = OnceLock::new();
+    if !on {
+        return LISTENING.get().cloned().unwrap_or(Ok(0));
     }
+    LISTENING.get_or_init(listen).clone()
+}
+
+/// Whether the API is on.
+pub fn enabled() -> bool {
+    ENABLED.load(Ordering::SeqCst)
+}
+
+/// Says the API can run jobs now: `/health` reports `ready`, and one JSON
+/// line goes to stdout for a program that started RBz and waits for it.
+pub fn announce_ready(port: u16) {
+    if READY.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let line = json!({
+        "event": "ready",
+        "port": port,
+        "version": env!("CARGO_PKG_VERSION"),
+        "pid": std::process::id(),
+        "data_dir": rbz_engine::data_dir().map(|d| d.display().to_string()),
+    });
+    let mut out = std::io::stdout().lock();
+    let _ = writeln!(out, "{line}");
+    let _ = out.flush();
+    eprintln!("rbz: API ready on http://127.0.0.1:{port}");
 }
 
 /// The port to listen on: `--api-port N`, then RBZ_API_PORT, then 9223.
+/// 0 picks a free port; the ready line says which.
 pub fn port() -> u16 {
-    let mut args = std::env::args();
-    while let Some(arg) = args.next() {
-        if arg == "--api-port"
-            && let Some(port) = args.next().and_then(|p| p.parse().ok())
-        {
-            return port;
-        }
-    }
-    std::env::var("RBZ_API_PORT")
-        .ok()
-        .and_then(|p| p.parse().ok())
+    crate::arg_value("--api-port")
+        .or_else(|| std::env::var("RBZ_API_PORT").ok())
+        .and_then(|p| p.trim().parse().ok())
         .unwrap_or(DEFAULT_PORT)
+}
+
+/// Pages open at once: `--max-pages N`, then RBZ_MAX_PAGES, then 4.
+pub fn max_pages() -> usize {
+    static MAX: OnceLock<usize> = OnceLock::new();
+    *MAX.get_or_init(|| {
+        crate::arg_value("--max-pages")
+            .or_else(|| std::env::var("RBZ_MAX_PAGES").ok())
+            .and_then(|n| n.trim().parse().ok())
+            .unwrap_or(DEFAULT_MAX_PAGES)
+            .clamp(1, 16)
+    })
 }
 
 /// The secret every request must carry. Read from RBZ_API_TOKEN, else from
@@ -406,25 +586,25 @@ fn new_token() -> String {
     out
 }
 
-fn serve() {
+/// Binds the port and starts answering on a thread of its own.
+fn listen() -> Result<u16, String> {
     let port = port();
-    let server = match tiny_http::Server::http(("127.0.0.1", port)) {
-        Ok(server) => server,
-        Err(err) => {
-            eprintln!("rbz: API could not listen on 127.0.0.1:{port}: {err}");
-            if HEADLESS.load(Ordering::SeqCst) {
-                // Another RBz already serves the API; nothing for us to do.
-                send(Call::Quit);
-            }
-            return;
-        }
-    };
-    let token = token();
+    let server = tiny_http::Server::http(("127.0.0.1", port))
+        .map_err(|err| format!("could not listen on 127.0.0.1:{port}: {err}"))?;
+    let port = server
+        .server_addr()
+        .to_ip()
+        .map_or(port, |addr| addr.port());
     eprintln!("rbz: API listening on http://127.0.0.1:{port}");
-    for request in server.incoming_requests() {
-        let token = token.clone();
-        std::thread::spawn(move || handle(request, &token));
-    }
+    std::thread::spawn(move || {
+        let token = token();
+        for request in server.incoming_requests() {
+            let token = token.clone();
+            std::thread::spawn(move || handle(request, &token));
+        }
+    });
+    std::thread::spawn(close_idle_pages);
+    Ok(port)
 }
 
 fn respond(request: tiny_http::Request, status: u16, body: Value) {
@@ -444,13 +624,28 @@ fn header<'a>(request: &'a tiny_http::Request, name: &str) -> Option<&'a str> {
         .map(|h| h.value.as_str())
 }
 
+/// The request's JSON body (POST) or query fields (GET).
+fn body(
+    request: &mut tiny_http::Request,
+    query: &HashMap<String, String>,
+) -> Result<Value, String> {
+    if *request.method() != tiny_http::Method::Post {
+        return Ok(query_to_json(query));
+    }
+    let mut text = String::new();
+    request
+        .as_reader()
+        .read_to_string(&mut text)
+        .map_err(|_| "could not read the body".to_string())?;
+    if text.trim().is_empty() {
+        return Ok(json!({}));
+    }
+    serde_json::from_str(&text).map_err(|err| format!("body is not JSON: {err}"))
+}
+
 fn handle(mut request: tiny_http::Request, token: &str) {
     if !ENABLED.load(Ordering::SeqCst) {
-        return respond(
-            request,
-            503,
-            json!({"ok": false, "error": "the API is turned off"}),
-        );
+        return respond(request, 503, error("disabled", "the API is turned off"));
     }
     // Web pages may not call the API: a browser always sends Origin on
     // cross-site requests, and a Host other than localhost means a DNS
@@ -459,7 +654,7 @@ fn handle(mut request: tiny_http::Request, token: &str) {
         return respond(
             request,
             403,
-            json!({"ok": false, "error": "requests from web pages are not allowed"}),
+            error("forbidden", "requests from web pages are not allowed"),
         );
     }
     let host_ok = header(&request, "Host").is_none_or(|h| {
@@ -467,11 +662,7 @@ fn handle(mut request: tiny_http::Request, token: &str) {
         matches!(name, "127.0.0.1" | "localhost" | "[::1]")
     });
     if !host_ok {
-        return respond(
-            request,
-            403,
-            json!({"ok": false, "error": "bad Host header"}),
-        );
+        return respond(request, 403, error("forbidden", "bad Host header"));
     }
 
     let (path, query) = match request.url().split_once('?') {
@@ -487,20 +678,32 @@ fn handle(mut request: tiny_http::Request, token: &str) {
         return respond(
             request,
             200,
-            json!({"ok": true, "name": "rbz", "version": env!("CARGO_PKG_VERSION")}),
+            json!({
+                "ok": true,
+                "name": "rbz",
+                "version": env!("CARGO_PKG_VERSION"),
+                "ready": READY.load(Ordering::SeqCst),
+                "headless": HEADLESS.load(Ordering::SeqCst),
+                "max_pages": max_pages(),
+            }),
         );
     }
     if !given.is_some_and(|g| constant_time_eq(g.trim(), token)) {
         return respond(
             request,
             401,
-            json!({"ok": false, "error": "missing or wrong token (see api-token.txt in the RBz settings folder)"}),
+            error(
+                "unauthorized",
+                "missing or wrong token (see api-token.txt in the RBz settings folder)",
+            ),
         );
     }
 
     let method = request.method().clone();
-    match (method, path.as_str()) {
-        (tiny_http::Method::Post, "/shutdown") => {
+    let post = method == tiny_http::Method::Post;
+    let get = method == tiny_http::Method::Get;
+    match path.as_str() {
+        "/shutdown" if post => {
             if HEADLESS.load(Ordering::SeqCst) {
                 respond(request, 200, json!({"ok": true}));
                 send(Call::Quit);
@@ -508,79 +711,87 @@ fn handle(mut request: tiny_http::Request, token: &str) {
                 respond(
                     request,
                     403,
-                    json!({"ok": false, "error": "only a headless RBz can be shut down"}),
+                    error("forbidden", "only a headless RBz can be shut down"),
                 );
             }
         }
-        (method @ (tiny_http::Method::Get | tiny_http::Method::Post), "/scrape") => {
-            let body = if method == tiny_http::Method::Post {
-                let mut text = String::new();
-                if request.as_reader().read_to_string(&mut text).is_err() {
-                    return respond(
-                        request,
-                        400,
-                        json!({"ok": false, "error": "could not read the body"}),
-                    );
-                }
-                match serde_json::from_str::<Value>(&text) {
-                    Ok(value) => value,
-                    Err(err) => {
-                        return respond(
-                            request,
-                            400,
-                            json!({"ok": false, "error": format!("body is not JSON: {err}")}),
-                        );
-                    }
-                }
-            } else {
-                query_to_json(&query)
+        "/scrape" if post || get => {
+            let request_json = match body(&mut request, &query) {
+                Ok(value) => value,
+                Err(err) => return respond(request, 400, error("bad_request", err)),
             };
-            match Request::from_json(&body) {
+            match Request::from_json(&request_json) {
                 Ok(job) => {
                     let (status, value) = run(job);
                     respond(request, status, value);
                 }
-                Err(err) => respond(request, 400, json!({"ok": false, "error": err})),
+                Err(err) => respond(request, 400, error("bad_request", err)),
             }
         }
+        "/close" if post => {
+            let name = body(&mut request, &query)
+                .ok()
+                .and_then(|b| b.get("page").and_then(Value::as_str).map(str::to_string));
+            match name {
+                Some(name) => {
+                    let closed = close_kept(&name);
+                    respond(request, 200, json!({"ok": true, "closed": closed}));
+                }
+                None => respond(request, 400, error("bad_request", "\"page\" is required")),
+            }
+        }
+        "/cancel" if post => {
+            let id = body(&mut request, &query).ok().and_then(|b| {
+                b.get("request_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            });
+            match id {
+                Some(id) => {
+                    let canceled = cancel(&id);
+                    respond(request, 200, json!({"ok": true, "canceled": canceled}));
+                }
+                None => respond(
+                    request,
+                    400,
+                    error("bad_request", "\"request_id\" is required"),
+                ),
+            }
+        }
+        "/pages" if get => respond(request, 200, json!({"ok": true, "pages": kept_pages()})),
         _ => respond(
             request,
             404,
-            json!({"ok": false, "error": "unknown endpoint (use POST /scrape)"}),
+            error(
+                "not_found",
+                "unknown endpoint (use POST /scrape, /close, /cancel or GET /pages)",
+            ),
         ),
     }
 }
 
-/// Runs one job on the UI thread and waits for its answer.
+/// The HTTP status for an answer, from its code.
+fn http_status(answer: &Value) -> u16 {
+    match answer.get("code").and_then(Value::as_str) {
+        None => 200,
+        Some("timeout") => 504,
+        Some("busy") => 503,
+        Some("no_page") => 404,
+        Some("canceled") => 409,
+        Some("internal") => 500,
+        // The page answered, but loading it or the script failed; still a
+        // valid answer.
+        Some(_) => 200,
+    }
+}
+
+/// Runs one request and waits for its answer.
 fn run(request: Request) -> (u16, Value) {
-    let _slot = Slot::take();
     let started = Instant::now();
-    let id = NEXT_ID.fetch_add(1, Ordering::SeqCst);
-    let timeout = Duration::from_millis(request.timeout_ms);
-    let (tx, rx) = mpsc::channel();
-    send(Call::Open(Arc::new(Job {
-        id,
-        request,
-        reply: Mutex::new(Some(tx)),
-    })));
-    let mut value = match rx.recv_timeout(timeout) {
-        Ok(value) => value,
-        Err(_) => {
-            send(Call::Close(id));
-            json!({"ok": false, "error": format!("timed out after {} ms", timeout.as_millis())})
-        }
-    };
-    let status = if value.get("ok") == Some(&Value::Bool(true)) {
-        200
-    } else if value
-        .get("error")
-        .and_then(Value::as_str)
-        .is_some_and(|e| e.starts_with("timed out"))
-    {
-        504
-    } else {
-        // The page answered, but the script failed; still a valid answer.
-        200
+    let deadline = started + Duration::from_millis(request.timeout_ms);
+    let mut value = match request.page.clone() {
+        Some(name) => run_in_kept(&name, request, deadline),
+        None => run_in_new(request, deadline),
     };
     if let Some(map) = value.as_object_mut() {
         map.insert(
@@ -588,36 +799,332 @@ fn run(request: Request) -> (u16, Value) {
             json!(started.elapsed().as_millis() as u64),
         );
     }
-    (status, value)
+    (http_status(&value), value)
 }
 
-/// One of the [`MAX_PAGES`] places for a page; waits while all are taken.
-struct Slot;
-
-fn slots() -> &'static (Mutex<usize>, Condvar) {
-    static SLOTS: OnceLock<(Mutex<usize>, Condvar)> = OnceLock::new();
-    SLOTS.get_or_init(|| (Mutex::new(0), Condvar::new()))
+fn busy() -> Value {
+    error(
+        "busy",
+        "timed out waiting for a free page (too many requests at once)",
+    )
 }
 
-impl Slot {
-    fn take() -> Self {
-        let (lock, cvar) = slots();
-        let mut used = lock.lock().unwrap_or_else(|e| e.into_inner());
-        while *used >= MAX_PAGES {
-            used = cvar.wait(used).unwrap_or_else(|e| e.into_inner());
+fn timed_out(timeout_ms: u64) -> Value {
+    error("timeout", format!("timed out after {timeout_ms} ms"))
+}
+
+/// Opens a page for `request`, and keeps it if asked.
+fn run_in_new(request: Request, deadline: Instant) -> Value {
+    let total_ms = request.timeout_ms;
+    let Some(slot) = slots().acquire(deadline) else {
+        return busy();
+    };
+    let page = NEXT_ID.fetch_add(1, Ordering::SeqCst);
+    let keep = request.keep.clone();
+    let keep_ms = request.keep_ms.unwrap_or(DEFAULT_KEEP_MS);
+    let timeout_ms = deadline
+        .saturating_duration_since(Instant::now())
+        .as_millis()
+        .max(1) as u64;
+    let (job, rx) = new_job(page, request, timeout_ms);
+    let Some(_tracked) = Tracked::new(&job) else {
+        return error("bad_request", "that request_id is already running");
+    };
+    send(Call::Open(job));
+    let mut value = wait(&rx, deadline, total_ms);
+    // The engine swaps an address it refuses to load (such as a blocked
+    // port) for a blank page.
+    if value.get("url").and_then(Value::as_str) == Some("about:blank") {
+        value = error(
+            "navigation",
+            "the page did not load (the engine refused the address)",
+        );
+    }
+    match keep {
+        Some(name) if keeps_page(&value) => {
+            let old = lock(kept()).insert(
+                name,
+                Kept {
+                    page,
+                    turn: Arc::new(Semaphore::new(1)),
+                    last_used: Instant::now(),
+                    keep_ms,
+                    waiting: 0,
+                    _slot: slot,
+                },
+            );
+            if let Some(old) = old {
+                send(Call::Close(old.page));
+            }
+        }
+        // Not kept: the UI thread drops the page when it answers; this
+        // covers timeouts and cancels, where it hasn't.
+        _ => send(Call::Close(page)),
+    }
+    value
+}
+
+/// Runs `request`'s script in the kept page `name`, one request at a time.
+fn run_in_kept(name: &str, request: Request, deadline: Instant) -> Value {
+    let total_ms = request.timeout_ms;
+    let no_page = || {
+        error(
+            "no_page",
+            format!("no kept page named \"{name}\" (it was closed or expired)"),
+        )
+    };
+    // Count as waiting so the page doesn't expire while this request queues.
+    let (page, turn) = {
+        let mut pages = lock(kept());
+        let Some(kept) = pages.get_mut(name) else {
+            return no_page();
+        };
+        kept.waiting += 1;
+        (kept.page, Arc::clone(&kept.turn))
+    };
+    let done_waiting = |touch: bool| {
+        if let Some(kept) = lock(kept()).get_mut(name)
+            && kept.page == page
+        {
+            kept.waiting -= 1;
+            if touch {
+                kept.last_used = Instant::now();
+            }
+        }
+    };
+    let Some(_turn) = turn.acquire(deadline) else {
+        done_waiting(false);
+        return busy();
+    };
+    {
+        let mut pages = lock(kept());
+        match pages.get_mut(name) {
+            Some(kept) if kept.page == page => {
+                if let Some(ms) = request.keep_ms {
+                    kept.keep_ms = ms;
+                }
+            }
+            _ => return no_page(),
+        }
+    }
+    let timeout_ms = deadline
+        .saturating_duration_since(Instant::now())
+        .as_millis()
+        .max(1) as u64;
+    let (job, rx) = new_job(page, request, timeout_ms);
+    let Some(_tracked) = Tracked::new(&job) else {
+        done_waiting(false);
+        return error("bad_request", "that request_id is already running");
+    };
+    send(Call::Run(job));
+    let value = wait(&rx, deadline, total_ms);
+    done_waiting(true);
+    if !keeps_page(&value) {
+        // A timed-out or canceled script may still be running (or stuck);
+        // start the next request on a fresh page instead.
+        let mut pages = lock(kept());
+        if pages.get(name).is_some_and(|k| k.page == page) {
+            pages.remove(name);
+        }
+        send(Call::Close(page));
+    }
+    value
+}
+
+fn new_job(page: u64, request: Request, timeout_ms: u64) -> (Arc<Job>, mpsc::Receiver<Value>) {
+    let (tx, rx) = mpsc::channel();
+    let job = Arc::new(Job {
+        page,
+        request,
+        timeout_ms,
+        reply: Mutex::new(Some(tx)),
+    });
+    (job, rx)
+}
+
+fn wait(rx: &mpsc::Receiver<Value>, deadline: Instant, timeout_ms: u64) -> Value {
+    match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        Ok(value) => value,
+        Err(_) => timed_out(timeout_ms),
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+// ---------------------------------------------------------------------------
+// Kept pages and running requests.
+
+/// A page kept open between requests.
+struct Kept {
+    page: u64,
+    /// One request at a time.
+    turn: Arc<Semaphore>,
+    last_used: Instant,
+    keep_ms: u64,
+    /// Requests waiting for or running in the page.
+    waiting: usize,
+    /// The page counts as one of the open pages until it closes.
+    _slot: Permit,
+}
+
+fn kept() -> &'static Mutex<HashMap<String, Kept>> {
+    static KEPT: OnceLock<Mutex<HashMap<String, Kept>>> = OnceLock::new();
+    KEPT.get_or_init(Default::default)
+}
+
+/// Closes the kept page `name`; a request running in it ends as canceled.
+fn close_kept(name: &str) -> bool {
+    let removed = lock(kept()).remove(name);
+    if let Some(kept) = &removed {
+        send(Call::Close(kept.page));
+    }
+    removed.is_some()
+}
+
+fn kept_pages() -> Value {
+    let pages = lock(kept());
+    let mut list: Vec<Value> = pages
+        .iter()
+        .map(|(name, k)| {
+            json!({
+                "page": name,
+                "busy": k.waiting > 0,
+                "idle_ms": k.last_used.elapsed().as_millis() as u64,
+                "keep_ms": k.keep_ms,
+            })
+        })
+        .collect();
+    list.sort_by(|a, b| a["page"].as_str().cmp(&b["page"].as_str()));
+    Value::Array(list)
+}
+
+/// Closes kept pages nobody used for their `keep_ms`, so a forgotten page
+/// can't hold one of the page places forever.
+fn close_idle_pages() {
+    loop {
+        std::thread::sleep(Duration::from_millis(500));
+        let expired: Vec<Kept> = {
+            let mut pages = lock(kept());
+            let names: Vec<String> = pages
+                .iter()
+                .filter(|(_, k)| {
+                    k.waiting == 0 && k.last_used.elapsed() >= Duration::from_millis(k.keep_ms)
+                })
+                .map(|(name, _)| name.clone())
+                .collect();
+            names.iter().filter_map(|n| pages.remove(n)).collect()
+        };
+        for page in expired {
+            send(Call::Close(page.page));
+        }
+    }
+}
+
+/// Requests in flight by their `request_id`, for `POST /cancel`.
+fn running() -> &'static Mutex<HashMap<String, Arc<Job>>> {
+    static RUNNING: OnceLock<Mutex<HashMap<String, Arc<Job>>>> = OnceLock::new();
+    RUNNING.get_or_init(Default::default)
+}
+
+/// Lists a job under its request id while it runs.
+struct Tracked(Option<String>);
+
+impl Tracked {
+    /// `None` when another running request has the same id.
+    fn new(job: &Arc<Job>) -> Option<Self> {
+        let Some(id) = job.request.request_id.clone() else {
+            return Some(Tracked(None));
+        };
+        let mut running = lock(running());
+        if running.contains_key(&id) {
+            return None;
+        }
+        running.insert(id.clone(), Arc::clone(job));
+        Some(Tracked(Some(id)))
+    }
+}
+
+impl Drop for Tracked {
+    fn drop(&mut self) {
+        if let Some(id) = &self.0 {
+            lock(running()).remove(id);
+        }
+    }
+}
+
+/// Ends the request with this id now; its page is closed.
+fn cancel(id: &str) -> bool {
+    let job = lock(running()).get(id).cloned();
+    match job {
+        Some(job) => {
+            job.answer(error("canceled", "the request was canceled"));
+            true
+        }
+        None => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Waiting for a free page.
+
+/// A counter of free places that waits up to a deadline.
+struct Semaphore {
+    used: Mutex<usize>,
+    freed: Condvar,
+    max: usize,
+}
+
+/// One taken place; given back when dropped.
+struct Permit(Arc<Semaphore>);
+
+impl Semaphore {
+    fn new(max: usize) -> Self {
+        Self {
+            used: Mutex::new(0),
+            freed: Condvar::new(),
+            max,
+        }
+    }
+
+    /// Takes a place, waiting until `deadline` at most.
+    fn acquire(self: &Arc<Self>, deadline: Instant) -> Option<Permit> {
+        let mut used = lock(&self.used);
+        while *used >= self.max {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return None;
+            }
+            used = self
+                .freed
+                .wait_timeout(used, left)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
         }
         *used += 1;
-        Slot
+        Some(Permit(Arc::clone(self)))
     }
 }
 
-impl Drop for Slot {
-    fn drop(&mut self) {
-        let (lock, cvar) = slots();
-        let mut used = lock.lock().unwrap_or_else(|e| e.into_inner());
-        *used -= 1;
-        cvar.notify_one();
+impl std::fmt::Debug for Permit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Permit")
     }
+}
+
+impl Drop for Permit {
+    fn drop(&mut self) {
+        let mut used = lock(&self.0.used);
+        *used -= 1;
+        self.0.freed.notify_all();
+    }
+}
+
+/// The places for open pages, [`max_pages`] of them.
+fn slots() -> &'static Arc<Semaphore> {
+    static SLOTS: OnceLock<Arc<Semaphore>> = OnceLock::new();
+    SLOTS.get_or_init(|| Arc::new(Semaphore::new(max_pages())))
 }
 
 fn constant_time_eq(a: &str, b: &str) -> bool {
@@ -665,10 +1172,18 @@ fn query_to_json(query: &HashMap<String, String>) -> Value {
     let mut map = serde_json::Map::new();
     for (key, value) in query {
         let value = match key.as_str() {
-            "wait_ms" | "timeout_ms" => {
+            "wait_ms" | "timeout_ms" | "keep_ms" => {
                 value.parse::<u64>().map(Value::from).unwrap_or(Value::Null)
             }
-            "html" | "text" => Value::Bool(matches!(value.as_str(), "1" | "true" | "yes" | "")),
+            "html" | "text" | "block_ads" => {
+                Value::Bool(matches!(value.as_str(), "1" | "true" | "yes" | ""))
+            }
+            "block" => value
+                .split(',')
+                .map(str::trim)
+                .filter(|kind| !kind.is_empty())
+                .map(|kind| Value::String(kind.to_string()))
+                .collect(),
             _ => Value::String(value.clone()),
         };
         map.insert(key.clone(), value);
@@ -686,18 +1201,70 @@ mod tests {
         assert_eq!(r.wait_until, WaitUntil::NetworkIdle);
         assert!(r.html && !r.text);
         assert_eq!(r.timeout_ms, DEFAULT_TIMEOUT_MS);
+        assert_eq!(r.rules, RequestRules::default());
         assert!(Request::from_json(&json!({})).is_err());
         assert!(Request::from_json(&json!({"url": "file:///c:/x"})).is_err());
         assert!(Request::from_json(&json!({"url": "https://a.b", "wait_until": "soon"})).is_err());
-        assert!(r.driver_script().contains("\"waitUntil\":\"networkidle\""));
+        assert!(
+            r.driver_script(5000)
+                .contains("\"waitUntil\":\"networkidle\"")
+        );
+        assert!(r.driver_script(5000).contains("\"timeout\":5000"));
+    }
+
+    #[test]
+    fn parses_kept_pages_and_options() {
+        let r = Request::from_json(&json!({"url": "https://dpm.lol/", "keep": "dpm", "keep_ms": 120000, "block": ["image", "font"], "block_ads": false, "on_bot_check": "show", "request_id": "job-1"})).unwrap();
+        assert_eq!(r.keep.as_deref(), Some("dpm"));
+        assert_eq!(r.keep_ms, Some(120_000));
+        assert!(r.rules.images && r.rules.fonts && !r.rules.media);
+        assert_eq!(r.rules.ads, Some(false));
+        assert!(r.show_bot_check);
+        assert_eq!(r.request_id.as_deref(), Some("job-1"));
+
+        let r = Request::from_json(&json!({"page": "dpm", "script": "1"})).unwrap();
+        assert!(r.url.is_none() && r.page.as_deref() == Some("dpm"));
+        // Exactly one of url and page; keep only with url; plain names.
+        assert!(Request::from_json(&json!({"page": "dpm", "url": "https://a.b"})).is_err());
+        assert!(Request::from_json(&json!({"page": "dpm", "keep": "x"})).is_err());
+        assert!(Request::from_json(&json!({"url": "https://a.b", "keep": "a b"})).is_err());
+        assert!(Request::from_json(&json!({"url": "https://a.b", "block": ["script"]})).is_err());
+        assert!(Request::from_json(&json!({"url": "https://a.b", "on_bot_check": "x"})).is_err());
+    }
+
+    #[test]
+    fn maps_codes_to_statuses() {
+        assert_eq!(http_status(&json!({"ok": true})), 200);
+        assert_eq!(http_status(&error("script", "x")), 200);
+        assert_eq!(http_status(&error("bot_check", "x")), 200);
+        assert_eq!(http_status(&error("timeout", "x")), 504);
+        assert_eq!(http_status(&error("busy", "x")), 503);
+        assert_eq!(http_status(&error("no_page", "x")), 404);
+        assert!(keeps_page(&json!({"ok": true})) && keeps_page(&error("script", "x")));
+        assert!(!keeps_page(&error("navigation", "x")) && !keeps_page(&error("timeout", "x")));
+    }
+
+    #[test]
+    fn slots_wait_until_the_deadline() {
+        let slots = Arc::new(Semaphore::new(1));
+        let soon = || Instant::now() + Duration::from_millis(50);
+        let first = slots.acquire(soon()).expect("a free slot");
+        let started = Instant::now();
+        assert!(slots.acquire(soon()).is_none(), "full until the deadline");
+        assert!(started.elapsed() >= Duration::from_millis(40));
+        drop(first);
+        assert!(slots.acquire(soon()).is_some());
     }
 
     #[test]
     fn decodes_queries() {
-        let q = parse_query("url=https%3A%2F%2Fa.b%2F%3Fx%3D1&script=document.title&html");
+        let q = parse_query(
+            "url=https%3A%2F%2Fa.b%2F%3Fx%3D1&script=document.title&html&block=image,font",
+        );
         assert_eq!(q["url"], "https://a.b/?x=1");
         let v = query_to_json(&q);
         assert_eq!(v["html"], json!(true));
+        assert_eq!(v["block"], json!(["image", "font"]));
         assert_eq!(percent_decode("a+b%2"), Some("a b%2".into()));
     }
 

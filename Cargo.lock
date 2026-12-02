@@ -3992,6 +3992,7 @@ dependencies = [
  "rfd",
  "serde_json",
  "tiny_http",
+ "windows",
  "winresource",
 ]
 
@@ -4002,6 +4003,7 @@ dependencies = [
  "adblock",
  "gtk",
  "raw-window-handle",
+ "webkit2gtk",
  "webview2-com",
  "windows",
  "windows-core",

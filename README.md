@@ -61,7 +61,7 @@ RBz can open pages out of sight for scripts: it loads the page in a hidden webvi
 **Turn it on** in one of two ways:
 
 - In the browser: Settings › "Local API". It serves while RBz is open.
-- Without a window: `rbz.exe --headless`. Nothing appears on screen; stop it with `POST /shutdown`. If RBz is already serving the API, the second copy quits.
+- Without a window: `rbz.exe --headless`. Nothing appears on screen; stop it with `POST /shutdown`. If the port is taken, it prints an error and exits with code 2. Programs that bundle RBz can give it its own folder (`--data-dir`), a free port (`--api-port 0`) and their process id (`--parent-pid`), and wait for its JSON "ready" line on stdout; see [docs/API.md](docs/API.md#running-rbz-from-another-program).
 
 The API listens on `127.0.0.1:9223` only (change it with `--api-port N` or `RBZ_API_PORT`). Every request needs the token in `%APPDATA%\RBz\api-token.txt` (Settings › "Copy API token" copies it), sent as `Authorization: Bearer <token>`. Requests from web pages are refused.
 
@@ -79,15 +79,19 @@ curl -X POST http://127.0.0.1:9223/scrape \
 
 | Field | Meaning |
 | --- | --- |
-| `url` | The page to open (required). |
+| `url` | The page to open. |
+| `keep`, `page` | `keep: "name"` keeps the page open afterwards; later requests with `page: "name"` (and no `url`) run their script in it straight away. |
 | `script` | JavaScript to run once the page is ready. An expression (`document.title`) or a function body (`const rows = …; return rows`). `await` works, and so do `rbz.waitFor(selector, ms)`, `rbz.sleep(ms)` and `rbz.idle()`. The returned value comes back as JSON; elements come back as their HTML. |
 | `wait_until` | `load` (default), `domcontentloaded`, or `networkidle` (no requests for half a second). |
 | `wait_for` | A CSS selector to wait for before running the script. The most reliable way to wait for content a page fetches. |
 | `wait_ms` | Extra milliseconds to wait after that. |
 | `timeout_ms` | Give up after this long (default 30000, at most 300000). |
 | `html`, `text` | `true` adds the page's HTML or visible text to the answer. |
+| `block`, `block_ads` | Resource kinds not to load (`["image", "media", "font", "stylesheet"]`) and ad blocking for this request (Windows). |
+| `on_bot_check` | `"show"` shows a bot check in a window for someone to pass, instead of failing. |
+| `request_id` | A name for `POST /cancel`. |
 
-The answer has `ok`, `result`, `url` (after redirects), `title`, `elapsed_ms`, and `error` when `ok` is false. At most four pages load at once; more requests wait their turn. Each page is destroyed when its answer is sent, and pages share the browser's WebView2 processes, so the API adds little memory. Sites behind a Cloudflare-style bot check (dpm.lol shows one to new visitors) are waited on until the check passes by itself. If it never does, open the site once in RBz and pass it there: the API uses the same cookies. [`examples/scrape.py`](examples/scrape.py) is a Python example that starts a headless RBz when needed.
+The answer has `ok`, `result`, `url` (after redirects), `title`, `status` (the page's HTTP status), `elapsed_ms`, and `code` plus `error` when `ok` is false (`code` is one of `bot_check`, `wait_for`, `script`, `navigation`, `timeout`, `busy`, `canceled`, `no_page`, …). At most four pages are open at once (`--max-pages`); more requests wait their turn, within their timeout. Each page is destroyed when its answer is sent, and pages share the browser's WebView2 processes, so the API adds little memory. Sites behind a Cloudflare-style bot check (dpm.lol shows one to new visitors) are waited on until the check passes by itself. If it never does, open the site once in RBz and pass it there: the API uses the same cookies. [`examples/scrape.py`](examples/scrape.py) is a Python example that starts a headless RBz when needed.
 
 ## Status
 

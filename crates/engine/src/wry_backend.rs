@@ -117,6 +117,11 @@ thread_local! {
 /// The browser profile folder, which must not depend on where the exe is,
 /// or every new download would start signed out with no site data.
 fn profile_dir() -> Option<PathBuf> {
+    if let Some(data) = crate::data_dir() {
+        let dir = data.join("Profile");
+        std::fs::create_dir_all(&dir).ok()?;
+        return Some(dir);
+    }
     let base = if cfg!(windows) {
         std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
     } else {

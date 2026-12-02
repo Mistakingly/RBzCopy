@@ -62,6 +62,12 @@ pub fn get() -> Option<&'static Blocker> {
     BLOCKER.get()
 }
 
+/// The blocker whether or not ad blocking is turned on in the settings, for
+/// pages that ask for it themselves. `None` until the lists are loaded.
+pub fn loaded() -> Option<&'static Blocker> {
+    BLOCKER.get()
+}
+
 /// Logs a blocked address when `RBZ_DEBUG` is set (used by the CI checks).
 pub fn note_blocked(url: &str) {
     static DEBUG: OnceLock<bool> = OnceLock::new();
@@ -97,6 +103,9 @@ pub fn start_loading() {
 }
 
 fn cache_dir() -> Option<PathBuf> {
+    if let Some(data) = crate::data_dir() {
+        return Some(data.join("filters"));
+    }
     let base = if cfg!(windows) {
         std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
     } else {

@@ -1,8 +1,10 @@
 name: API
 
-# Checks the local scraping API on Windows: starts `rbz.exe --headless`,
-# scrapes a local JavaScript-rendered page and a few real sites, and prints
-# the answers and the WebView2 memory use to the job log.
+# Checks the local scraping API on Windows: starts `rbz.exe --headless` the
+# way a program that bundles it would (own data folder, free port, ready
+# line), scrapes a local JavaScript-rendered page and a few real sites,
+# checks kept pages, error codes, blocking, cancel and start-up failures,
+# and prints the answers and the WebView2 memory use to the job log.
 on:
   push:
     branches: [main]
@@ -22,6 +24,7 @@ jobs:
           New-Item -ItemType Directory -Force site | Out-Null
           @'
           <!doctype html><html><head><title>Champs</title></head><body><div id=app>loading</div>
+          <img id=pic src="pic.png">
           <script>
           setTimeout(function () {
             fetch('data.json').then(r => r.json()).then(d => {
@@ -32,40 +35,111 @@ jobs:
           </script></body></html>
           '@ | Out-File -Encoding utf8NoBOM site/index.html
           '[{"name":"Ahri","wr":51.2},{"name":"Lux","wr":49.8}]' | Out-File -Encoding utf8NoBOM site/data.json
+          [IO.File]::WriteAllBytes("$PWD/site/pic.png", [Convert]::FromBase64String("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="))
           $web = Start-Process python -ArgumentList "-m","http.server","8765","--directory","site" -PassThru
 
+          # Start it like a bundling program: own data folder, any free
+          # port, a per-start token, and wait for the ready line.
           $env:RBZ_API_TOKEN = "ci-token-0123456789abcdef"
-          $rbz = Start-Process target/debug/rbz.exe -ArgumentList "--headless" -PassThru `
+          $data = Join-Path $PWD "rbz-data"
+          $rbz = Start-Process target/debug/rbz.exe -ArgumentList "--headless","--data-dir",$data,"--api-port","0","--max-pages","2" -PassThru `
             -RedirectStandardOutput rbz-out.txt -RedirectStandardError rbz-err.txt
-          $api = "http://127.0.0.1:9223"
-          for ($i = 0; $i -lt 60; $i++) {
-            try { Invoke-RestMethod "$api/health" | Out-Null; break } catch { Start-Sleep -Milliseconds 500 }
+          $ready = $null
+          for ($i = 0; $i -lt 120 -and -not $ready; $i++) {
+            Start-Sleep -Milliseconds 500
+            $ready = Get-Content rbz-out.txt -ErrorAction SilentlyContinue | Where-Object { $_ -match '"event":"ready"' } | Select-Object -First 1
           }
+          "ready line: $ready"
+          $failed = $false
+          if (-not $ready) { "FAIL: no ready line"; Get-Content rbz-err.txt -Tail 30; exit 1 }
+          $port = ($ready | ConvertFrom-Json).port
+          $api = "http://127.0.0.1:$port"
+          $health = Invoke-RestMethod "$api/health"
+          "health: $($health | ConvertTo-Json -Compress)"
+          if (-not $health.ready) { "FAIL: health not ready"; $failed = $true }
+          if (-not (Test-Path (Join-Path $data "Profile"))) { "FAIL: profile not in the data folder"; $failed = $true }
+          if (Test-Path (Join-Path $env:LOCALAPPDATA "RBz\Profile")) { "FAIL: touched the normal profile"; $failed = $true }
+
           $headers = @{ Authorization = "Bearer $env:RBZ_API_TOKEN" }
-          function Scrape($body) {
-            $json = $body | ConvertTo-Json -Compress
+          function Call($path, $body) {
+            $json = $body | ConvertTo-Json -Compress -Depth 5
             try {
-              $r = Invoke-RestMethod -Method Post "$api/scrape" -Headers $headers -Body $json -ContentType "application/json" -TimeoutSec 90
-            } catch { $r = $_.ErrorDetails.Message }
+              $r = Invoke-RestMethod -Method Post "$api$path" -Headers $headers -Body $json -ContentType "application/json" -TimeoutSec 120 -StatusCodeVariable code
+            } catch { $code = [int]$_.Exception.Response.StatusCode; $r = $_.ErrorDetails.Message | ConvertFrom-Json }
             $out = $r | ConvertTo-Json -Depth 6 -Compress
             if ($out.Length -gt 1500) { $out = $out.Substring(0, 1500) + "..." }
-            Write-Host "$($body.url) -> $out"
+            Write-Host "$path $($body.url)$($body.page) -> $code $out"
+            $r | Add-Member -NotePropertyName http -NotePropertyValue $code -Force
             $r
           }
+          function Scrape($body) { Call "/scrape" $body }
+          function Check($ok, $what) { if (-not $ok) { Write-Host "FAIL: $what"; $script:failed = $true } }
 
-          $failed = $false
-          $r = Scrape @{ url = "http://127.0.0.1:8765/"; wait_for = ".champ"; script = "[...document.querySelectorAll('.champ b')].map(b => b.textContent)" }
-          if (($r.result -join ",") -ne "Ahri,Lux") { "FAIL: local page"; $failed = $true }
-          $r = Scrape @{ url = "http://127.0.0.1:8765/"; script = "const n = 1 + 1;`nreturn n" }
-          if ($r.result -ne 2) { "FAIL: function body"; $failed = $true }
-          $r = Scrape @{ url = "http://127.0.0.1:8765/"; script = "nope(" }
-          if ($r.ok -or $r.error -notmatch "syntax") { "FAIL: syntax error"; $failed = $true }
+          $local = "http://127.0.0.1:8765/"
+          $r = Scrape @{ url = $local; wait_for = ".champ"; script = "[...document.querySelectorAll('.champ b')].map(b => b.textContent)" }
+          Check (($r.result -join ",") -eq "Ahri,Lux") "local page"
+          Check ($r.status -eq 200) "status 200"
+          $r = Scrape @{ url = $local; script = "const n = 1 + 1;`nreturn n" }
+          Check ($r.result -eq 2) "function body"
+          $r = Scrape @{ url = $local; script = "nope(" }
+          Check (-not $r.ok -and $r.code -eq "script") "syntax error code"
+          $r = Scrape @{ url = $local; script = "throw new Error('boom')" }
+          Check ($r.code -eq "script" -and $r.error -eq "boom") "thrown error"
           try { Invoke-RestMethod -Method Post "$api/scrape" -Body '{"url":"http://127.0.0.1:8765/"}' | Out-Null; "FAIL: no token accepted"; $failed = $true } catch { "no token -> $($_.Exception.Response.StatusCode)" }
+
+          # Error codes and the HTTP status of the page.
+          $r = Scrape @{ url = $local; wait_for = ".never"; timeout_ms = 3000 }
+          Check ($r.code -eq "wait_for") "wait_for code"
+          $r = Scrape @{ url = $local; script = "new Promise(() => {})"; timeout_ms = 2000 }
+          Check ($r.code -eq "timeout" -and $r.http -eq 504) "timeout code"
+          $r = Scrape @{ url = "http://127.0.0.1:59999/"; timeout_ms = 10000 }
+          Check ($r.code -eq "navigation") "navigation code (refused)"
+          $r = Scrape @{ url = "https://nonexistent.invalid/"; timeout_ms = 10000 }
+          Check ($r.code -eq "navigation") "navigation code (DNS)"
+          $r = Scrape @{ url = "${local}missing"; script = "document.title"; timeout_ms = 10000 }
+          Check ($r.ok -and $r.status -eq 404) "404 status"
+
+          # Blocking images.
+          $img = "await rbz.sleep(300); const i = document.getElementById('pic'); return i.complete && i.naturalWidth"
+          $r = Scrape @{ url = $local; script = $img }
+          Check ($r.result -eq 1) "image loads by default"
+          $r = Scrape @{ url = $local; script = $img; block = @("image") }
+          Check ($r.result -eq 0) "image blocked"
+
+          # Kept pages: one load, then scripts and fetches without loading.
+          $r = Scrape @{ url = $local; keep = "k"; keep_ms = 60000; script = "window.mark = 41; document.title" }
+          Check ($r.ok) "keep a page"
+          $r = Scrape @{ page = "k"; script = "window.mark + 1" }
+          Check ($r.result -eq 42) "script runs in the kept page"
+          $r = Scrape @{ page = "k"; script = "const r = await fetch('data.json'); return (await r.json()).length" }
+          Check ($r.result -eq 2 -and $r.elapsed_ms -lt 2000) "fetch in the kept page"
+          $r = Scrape @{ page = "k"; script = "throw new Error('x')" }
+          $r = Scrape @{ page = "k"; script = "window.mark" }
+          Check ($r.result -eq 41) "kept page survives a script error"
+          $pages = Invoke-RestMethod "$api/pages" -Headers $headers
+          "pages: $($pages | ConvertTo-Json -Compress)"
+          $r = Scrape @{ page = "nope"; script = "1" }
+          Check ($r.code -eq "no_page" -and $r.http -eq 404) "no_page"
+
+          # Both page places taken (k, plus a slow one): the next request is busy.
+          $slow = Start-Job -ScriptBlock { param($api, $t) Invoke-RestMethod -Method Post "$api/scrape" -Headers @{ Authorization = "Bearer $t" } -Body '{"url":"http://127.0.0.1:8765/","script":"await rbz.sleep(15000); return 1","request_id":"slow-1"}' -ContentType "application/json" } -ArgumentList $api, $env:RBZ_API_TOKEN
+          Start-Sleep 5
+          $r = Scrape @{ url = $local; timeout_ms = 1500 }
+          Check ($r.code -eq "busy" -and $r.http -eq 503) "busy"
+          $r = Call "/cancel" @{ request_id = "slow-1" }
+          Check ($r.canceled) "cancel"
+          $slow | Wait-Job -Timeout 30 | Out-Null
+          $r = Call "/close" @{ page = "k" }
+          Check ($r.closed) "close"
+          $r = Scrape @{ page = "k"; script = "1" }
+          Check ($r.code -eq "no_page") "closed page is gone"
 
           # Real sites, for the log (they may change or show bot checks).
           Scrape @{ url = "https://example.com/"; script = "document.querySelector('h1').textContent" } | Out-Null
-          Scrape @{ url = "https://www.leagueoflegends.com/en-us/champions/"; wait_until = "networkidle"; script = "[...new Set([...document.querySelectorAll('a[href*=`"/champions/`"]')].map(a => a.innerText.trim()).filter(Boolean))].slice(0, 10)" } | Out-Null
-          Scrape @{ url = "https://dpm.lol/"; wait_ms = 3000; text = $true; script = "document.title" } | Out-Null
+          Scrape @{ url = "https://www.leagueoflegends.com/en-us/champions/"; wait_until = "networkidle"; block = @("image", "media", "font"); script = "[...new Set([...document.querySelectorAll('a[href*=`"/champions/`"]')].map(a => a.innerText.trim()).filter(Boolean))].slice(0, 10)" } | Out-Null
+          $r = Scrape @{ url = "https://dpm.lol/"; keep = "dpm"; wait_until = "domcontentloaded"; block = @("image", "media", "font"); timeout_ms = 60000; script = "document.title" }
+          if ($r.ok) { Scrape @{ page = "dpm"; script = "const r = await fetch('/v1/search?gameName=Faker'); return { status: r.status, body: (await r.text()).slice(0, 300) }" } | Out-Null }
+          Call "/close" @{ page = "dpm" } | Out-Null
 
           # Parallel requests, then memory once they are done.
           $jobs = 1..6 | ForEach-Object {
@@ -77,15 +151,36 @@ jobs:
           }
           $results = $jobs | Wait-Job | Receive-Job
           "parallel results: $($results -join ',')"
-          if (($results | Where-Object { $_ -eq 2 }).Count -ne 6) { "FAIL: parallel"; $failed = $true }
+          Check (($results | Where-Object { $_ -eq 2 }).Count -eq 6) "parallel"
           Start-Sleep 3
           $wv = Get-Process msedgewebview2 -ErrorAction SilentlyContinue
           "WebView2 processes after the jobs: $($wv.Count), private memory $([math]::Round(($wv | Measure-Object PrivateMemorySize64 -Sum).Sum / 1MB)) MB"
 
+          # A second RBz on the same port fails loudly.
+          $second = Start-Process target/debug/rbz.exe -ArgumentList "--headless","--data-dir","$data-2","--api-port",$port -PassThru -Wait `
+            -RedirectStandardOutput rbz2-out.txt -RedirectStandardError rbz2-err.txt
+          "second RBz on the same port: exit code $($second.ExitCode), stdout $(Get-Content rbz2-out.txt)"
+          Check ($second.ExitCode -eq 2) "port conflict exit code"
+          Check ((Get-Content rbz2-out.txt -Raw) -match '"code":"port_in_use"') "port conflict line"
+
           Invoke-RestMethod -Method Post "$api/shutdown" -Headers $headers | Out-Null
           Start-Sleep 3
           "rbz exited after /shutdown: $($rbz.HasExited)"
-          if (-not $rbz.HasExited) { "FAIL: shutdown"; $failed = $true; Stop-Process $rbz -Force }
+          Check ($rbz.HasExited) "shutdown"
+          if (-not $rbz.HasExited) { Stop-Process $rbz -Force }
+
+          # --parent-pid: RBz quits when its parent does.
+          $parent = Start-Process pwsh -ArgumentList "-NoProfile","-Command","Start-Sleep 600" -PassThru
+          $child = Start-Process target/debug/rbz.exe -ArgumentList "--headless","--data-dir",$data,"--api-port","0","--parent-pid",$parent.Id -PassThru `
+            -RedirectStandardOutput rbz3-out.txt -RedirectStandardError rbz3-err.txt
+          Start-Sleep 8
+          Check (-not $child.HasExited) "child runs while the parent does"
+          Stop-Process $parent -Force
+          Start-Sleep 5
+          "rbz exited after its parent: $($child.HasExited)"
+          Check ($child.HasExited) "parent-pid"
+          if (-not $child.HasExited) { Stop-Process $child -Force }
+
           Stop-Process $web -Force
           "--- rbz stderr"; Get-Content rbz-err.txt -Tail 30
           if ($failed) { exit 1 }
