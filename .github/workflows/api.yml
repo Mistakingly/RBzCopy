@@ -127,13 +127,13 @@ jobs:
           $r = Scrape @{ url = $local; timeout_ms = 1500 }
           Check ($r.code -eq "busy" -and $r.http -eq 503) "busy"
           # A request queued behind the full pages can be canceled too.
-          $queued = Start-Job -ScriptBlock { param($api, $t) try { Invoke-RestMethod -Method Post "$api/scrape" -Headers @{ Authorization = "Bearer $t" } -Body '{"url":"http://127.0.0.1:8765/","request_id":"queued-1","timeout_ms":60000}' -ContentType "application/json" } catch { $_.ErrorDetails.Message } } -ArgumentList $api, $env:RBZ_API_TOKEN
+          $queued = Start-Job -ScriptBlock { param($api, $t) (Invoke-WebRequest -Method Post "$api/scrape" -Headers @{ Authorization = "Bearer $t" } -Body '{"url":"http://127.0.0.1:8765/","request_id":"queued-1","timeout_ms":60000}' -ContentType "application/json" -SkipHttpErrorCheck).Content } -ArgumentList $api, $env:RBZ_API_TOKEN
           Start-Sleep 3
           $r = Call "/cancel" @{ request_id = "queued-1" }
           Check ($r.canceled) "cancel a queued request"
           $q = $queued | Wait-Job -Timeout 10 | Receive-Job
           "queued request after cancel: $q"
-          Check ("$q" -match "canceled") "queued request ends as canceled"
+          Check ("$q" -match '"code":"canceled"') "queued request ends as canceled"
           $r = Call "/cancel" @{ request_id = "slow-1" }
           Check ($r.canceled) "cancel"
           $slow | Wait-Job -Timeout 30 | Out-Null
