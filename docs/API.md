@@ -64,7 +64,7 @@ Other start options:
 | `--user-agent TEXT` | `RBZ_USER_AGENT` | Replaces the engine's user agent string for every page. |
 | | `RBZ_API_TOKEN` | Use this token instead of the one in `api-token.txt`. |
 
-Options take `--name value` or `--name=value`.
+Options take `--name value` or `--name=value`. Web addresses given after the options (`rbz https://example.com`) open as tabs in the normal browser, and the last one is selected. A tab that is already open at that address is selected instead of opening it again.
 
 Only one RBz can serve the API on a port. A headless RBz that can't get its port **fails loudly**: it prints an error line, and exits with code 2 (see [Running RBz from another program](#running-rbz-from-another-program)), so a program never ends up talking to some other RBz by mistake. The normal browser window just logs it and runs without the API.
 

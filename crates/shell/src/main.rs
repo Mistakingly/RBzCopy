@@ -133,6 +133,13 @@ fn arg_value(name: &str) -> Option<String> {
     None
 }
 
+fn url_args() -> Vec<String> {
+    std::env::args()
+        .skip(1)
+        .filter(|a| a.starts_with("http://") || a.starts_with("https://"))
+        .collect()
+}
+
 /// Tells a program that started RBz (and reads its stdout) why it stops,
 /// then exits with `code`.
 fn fail_startup(code: &str, message: &str, exit_code: i32) -> ! {
@@ -581,6 +588,15 @@ impl Browser {
                 tab.pinned = saved.pinned;
             }
             if saved.active {
+                active = Some(id);
+            }
+        }
+        if !browser.headless {
+            for url in url_args() {
+                let id = match browser.tabs.iter().find(|t| t.url == url) {
+                    Some(tab) => tab.id,
+                    None => browser.add_tab(url),
+                };
                 active = Some(id);
             }
         }
