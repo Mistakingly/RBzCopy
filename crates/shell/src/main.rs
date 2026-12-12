@@ -133,6 +133,13 @@ fn arg_value(name: &str) -> Option<String> {
     None
 }
 
+fn url_args() -> Vec<String> {
+    std::env::args()
+        .skip(1)
+        .filter(|a| a.starts_with("http://") || a.starts_with("https://"))
+        .collect()
+}
+
 /// Tells a program that started RBz (and reads its stdout) why it stops,
 /// then exits with `code`.
 fn fail_startup(code: &str, message: &str, exit_code: i32) -> ! {
@@ -163,6 +170,28 @@ fn use_data_dir() {
         );
     }
     rbz_engine::set_data_dir(dir);
+}
+
+fn use_identity() {
+    let from = |flag: &str, var: &str| {
+        arg_value(flag)
+            .or_else(|| std::env::var(var).ok())
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    };
+    let languages: Vec<String> = from("--lang", "RBZ_LANG")
+        .map(|v| {
+            v.split([',', ':', ' '])
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .map(String::from)
+                .collect()
+        })
+        .unwrap_or_default();
+    rbz_engine::set_identity(rbz_engine::Identity {
+        languages,
+        user_agent: from("--user-agent", "RBZ_USER_AGENT"),
+    });
 }
 
 /// `--parent-pid PID`: quit when that process ends, so a program that runs
@@ -258,12 +287,24 @@ fn engine_events() -> impl Stream<Item = Message> {
 }
 
 fn main() -> iced::Result {
+    use_identity();
     use_data_dir();
     watch_parent();
     prefer_x11();
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("DISPLAY").is_none_or(|d| d.is_empty()) {
+        fail_startup(
+            "no_display",
+            "no X display: RBz needs one even with --headless; run it under Xvfb (xvfb-run -a rbz --headless) or set DISPLAY",
+            1,
+        );
+    }
     if let Err(err) = rbz_engine::init_platform() {
-        eprintln!("rbz: could not initialise the platform toolkit: {err}");
-        std::process::exit(1);
+        fail_startup(
+            "platform",
+            &format!("could not initialise the platform toolkit: {err}"),
+            1,
+        );
     }
     rbz_engine::blocker::start_loading();
 
@@ -303,6 +344,11 @@ fn config_dir() -> Option<std::path::PathBuf> {
 /// wry can only embed a child webview into an X11 window on Linux, so run
 /// through XWayland when a Wayland session is detected.
 fn prefer_x11() {
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none() {
+        // SAFETY: called at the very start of `main`, before any other thread exists.
+        unsafe { std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1") }; // needs a GPU; crashes the window under Xvfb
+    }
     #[cfg(target_os = "linux")]
     if std::env::var_os("WAYLAND_DISPLAY").is_some() {
         // SAFETY: called at the very start of `main`, before any other thread exists.
@@ -547,6 +593,15 @@ impl Browser {
                 tab.pinned = saved.pinned;
             }
             if saved.active {
+                active = Some(id);
+            }
+        }
+        if !browser.headless {
+            for url in url_args() {
+                let id = match browser.tabs.iter().find(|t| t.url == url) {
+                    Some(tab) => tab.id,
+                    None => browser.add_tab(url),
+                };
                 active = Some(id);
             }
         }

@@ -60,9 +60,11 @@ Other start options:
 | `--data-dir PATH` | `RBZ_DATA_DIR` | Keep everything (settings, token, history, cookies and the browser profile, the ad-block list cache) in this folder instead of `%APPDATA%\RBz` and `%LOCALAPPDATA%\RBz`. The folder is made if needed. |
 | `--max-pages N` | `RBZ_MAX_PAGES` | Pages open at once (1 to 16, default 4). |
 | `--parent-pid PID` | | Quit when that process ends. |
+| `--lang LIST` | `RBZ_LANG` | The languages pages are told the browser prefers, in order, such as `et,en`. Sent as `Accept-Language` and shown in `navigator.languages`. Without it, the engine's default applies (on Linux, only `en-US`). On Windows only the first language is used, and WebKitGTK shows only the first in `navigator.languages`. |
+| `--user-agent TEXT` | `RBZ_USER_AGENT` | Replaces the engine's user agent string for every page. |
 | | `RBZ_API_TOKEN` | Use this token instead of the one in `api-token.txt`. |
 
-Options take `--name value` or `--name=value`.
+Options take `--name value` or `--name=value`. Web addresses given after the options (`rbz https://example.com`) open as tabs in the normal browser, and the last one is selected. A tab that is already open at that address is selected instead of opening it again.
 
 Only one RBz can serve the API on a port. A headless RBz that can't get its port **fails loudly**: it prints an error line, and exits with code 2 (see [Running RBz from another program](#running-rbz-from-another-program)), so a program never ends up talking to some other RBz by mistake. The normal browser window just logs it and runs without the API.
 
@@ -121,6 +123,7 @@ Give either `url` (open a page) or `page` (use a kept page), not both.
 | `block` | list | `[]` | Kinds of resources the page may not load: any of `"image"`, `"media"`, `"font"`, `"stylesheet"`. Pages load faster and use less memory. Scripts and fetches are never blocked (bot checks need them). Windows only; elsewhere it is ignored. |
 | `block_ads` | bool | the setting | Block ads and trackers in this page, whatever Settings › "Block ads and trackers" says. Leave it out to follow the setting. Windows only. |
 | `on_bot_check` | string | `"fail"` | `"show"`: when the page hits a bot check, show it in a window so someone at the PC can pass it, and keep waiting (up to `timeout_ms`). See [bot checks](#cloudflare-and-other-bot-checks). |
+| `on_dialog` | string | `"dismiss"` | How `alert`, `confirm` and `prompt` are answered. `"dismiss"`: `confirm` returns false and `prompt` returns null. `"accept"`: `confirm` returns true and `prompt` returns its default text. Either way the page never waits, and the answer lists them in `dialogs`. |
 
 The `timeout_ms` clock starts when RBz gets the request, so time spent waiting for a free page counts too. A request that can't get a page before its timeout ends with `code: "busy"`.
 
@@ -153,6 +156,7 @@ Always JSON:
 | `title` | The page's title. |
 | `status` | The HTTP status of the page's main document (200, 404, 500…), so you can tell a missing page from an empty one. A 404 page still loads and runs your script, so check it yourself. `null` when the engine doesn't say (a few cached or local pages). In a kept page, the status of its last load. |
 | `html`, `text` | Only when you asked for them. Also sent when `ok` is false, which helps you see what the page showed. |
+| `dialogs` | Only when the page showed any since the last answer: a list of `{"type": "alert" \| "confirm" \| "prompt", "message": "…", "accepted": true \| false}`, oldest first. |
 | `elapsed_ms` | How long the whole request took. |
 
 HTTP status codes:
@@ -211,7 +215,7 @@ So usually it is best to pick out exactly what you need in the script and return
 
 **Finding the right selectors.** Open the site in Chrome or Edge, right-click the number you want › **Inspect**, and look at the element's tag and classes. Prefer stable things like `id`, `data-*` attributes or table structure over long generated class names (`css-1x2y3z`), which change whenever the site is rebuilt.
 
-**Dialogs and pop-ups** can't get in the way: `alert`, `confirm` and `prompt` do nothing in API pages, and links that open new windows are ignored. The page also believes it is visible on screen, so sites that pause when hidden keep working.
+**Dialogs and pop-ups** can't get in the way: `alert`, `confirm` and `prompt` never wait in API pages. They are answered as `on_dialog` says (dismissed unless you send `"accept"`) and listed in the answer's `dialogs`. Links that open new windows are ignored. The page also believes it is visible on screen, so sites that pause when hidden keep working.
 
 ## Waiting for the page
 
@@ -453,6 +457,8 @@ Wait for it, take `port` from it, then send requests. (`GET /health` also says `
 | Exit code | Line | Meaning |
 | --- | --- | --- |
 | 2 | `{"event":"error","code":"port_in_use","error":"…"}` | The port is taken. Only happens with a fixed `--api-port`. |
+| 1 | `{"event":"error","code":"no_display","error":"…"}` | Linux only: there is no X display. Run it under Xvfb (see [Linux](#linux)). |
+| 1 | `{"event":"error","code":"platform","error":"…"}` | The window toolkit or web engine could not start. |
 | 1 | `{"event":"error","code":"data_dir","error":"…"}` | The data folder couldn't be made. |
 
 Everything else RBz logs goes to stderr. Read (or discard) stdout and stderr so the pipes never fill up.
@@ -484,6 +490,10 @@ RBz also runs on Linux (WebKitGTK), but it needs an X11 display even with `--hea
 sudo apt-get install xvfb libwebkit2gtk-4.1-0 libxkbcommon-x11-0
 xvfb-run -a ./rbz --headless --data-dir ./rbz-data --api-port 0
 ```
+
+Without a display, RBz exits with code 1 and the `no_display` error line instead of starting. RBz turns off WebKitGTK's DMA-BUF renderer, which needs a GPU and crashes the window under Xvfb; set `WEBKIT_DISABLE_DMABUF_RENDERER=0` to keep it.
+
+On Linux the engine tells sites it prefers only `en-US` and uses WebKitGTK's own user agent, which names an old Safari version. Use `--lang` (for example `--lang et,en`) to send the languages your users would.
 
 Differences from Windows: `block` and `block_ads` are ignored, `on_bot_check: "show"` can't show a window from a headless RBz, and there are no release builds for Linux yet. Everything else (kept pages, codes, `status`, the ready line) works the same.
 

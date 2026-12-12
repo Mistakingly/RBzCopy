@@ -200,6 +200,8 @@ impl WryEngine {
                     .build_as_child(parent)
             })
             .map_err(|e| e.to_string())?;
+        #[cfg(target_os = "linux")]
+        apply_languages(&view);
 
         #[cfg(windows)]
         if let Err(err) = crate::windows::install_request_filter(&view) {
@@ -242,12 +244,40 @@ impl BrowserTuning for WebViewBuilder<'_> {
     #[cfg(windows)]
     fn with_browser_tuning(self) -> Self {
         use wry::WebViewBuilderExtWindows;
-        self.with_additional_browser_args(BROWSER_ARGS)
+        let identity = crate::identity();
+        let builder = match identity.languages.first() {
+            Some(lang) => {
+                self.with_additional_browser_args(format!("{BROWSER_ARGS} --lang={lang}")) // WebView2 takes one locale
+            }
+            None => self.with_additional_browser_args(BROWSER_ARGS),
+        };
+        with_user_agent(builder)
     }
 
     #[cfg(not(windows))]
     fn with_browser_tuning(self) -> Self {
-        self
+        with_user_agent(self)
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn apply_languages(view: &WebView) {
+    use webkit2gtk::{WebContextExt, WebViewExt};
+    use wry::WebViewExtUnix;
+    let languages = &crate::identity().languages;
+    if languages.is_empty() {
+        return;
+    }
+    if let Some(context) = view.webview().context() {
+        let tags: Vec<&str> = languages.iter().map(String::as_str).collect();
+        context.set_preferred_languages(&tags);
+    }
+}
+
+fn with_user_agent(builder: WebViewBuilder<'_>) -> WebViewBuilder<'_> {
+    match &crate::identity().user_agent {
+        Some(ua) => builder.with_user_agent(ua.as_str()),
+        None => builder,
     }
 }
 

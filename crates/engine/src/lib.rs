@@ -30,6 +30,22 @@ pub fn data_dir() -> Option<&'static std::path::Path> {
 
 static DATA_DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Identity {
+    pub languages: Vec<String>,
+    pub user_agent: Option<String>,
+}
+
+pub fn set_identity(identity: Identity) {
+    let _ = IDENTITY.set(identity);
+}
+
+pub fn identity() -> &'static Identity {
+    IDENTITY.get_or_init(Identity::default)
+}
+
+static IDENTITY: std::sync::OnceLock<Identity> = std::sync::OnceLock::new();
+
 /// A cookie to add to the browser's cookie jar (see [`WryEngine::add_cookies`]).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Cookie {

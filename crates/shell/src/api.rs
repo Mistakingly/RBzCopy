@@ -108,6 +108,7 @@ pub struct Request {
     /// Show the page in a window when it hits a bot check, so someone can
     /// pass it, instead of failing.
     pub show_bot_check: bool,
+    pub accept_dialogs: bool,
     /// Resource kinds to refuse and whether to block ads.
     pub rules: RequestRules,
 }
@@ -187,6 +188,15 @@ impl Request {
                 ));
             }
         };
+        let accept_dialogs = match str_field("on_dialog").as_deref() {
+            None | Some("dismiss") => false,
+            Some("accept") => true,
+            Some(other) => {
+                return Err(format!(
+                    "unknown on_dialog \"{other}\" (use dismiss or accept)"
+                ));
+            }
+        };
         let mut rules = RequestRules {
             ads: value.get("block_ads").and_then(Value::as_bool),
             ..RequestRules::default()
@@ -226,6 +236,7 @@ impl Request {
             text: flag("text"),
             request_id: name_field("request_id")?,
             show_bot_check,
+            accept_dialogs,
             rules,
         })
     }
@@ -246,6 +257,7 @@ impl Request {
             "html": self.html,
             "text": self.text,
             "showBotCheck": self.show_bot_check,
+            "acceptDialogs": self.accept_dialogs,
         });
         DRIVER_SCRIPT.replace("__CONFIG__", &config.to_string())
     }
@@ -254,8 +266,8 @@ impl Request {
     /// kept page uses its own request's flags, not the opening request's.
     pub fn output_flags(&self) -> String {
         format!(
-            "window.rbz && (window.rbz.__out = {{ html: {}, text: {} }});",
-            self.html, self.text
+            "window.rbz && (window.rbz.__out = {{ html: {}, text: {}, acceptDialogs: {} }});",
+            self.html, self.text, self.accept_dialogs
         )
     }
 }
@@ -271,15 +283,22 @@ const DRIVER_SCRIPT: &str = r#"
   // The engine's own error page (DNS, refused, TLS...): nothing to scrape.
   if (/^chrome-error:/.test(location.href)) { post({ t: 'errorpage' }); return; }
   post({ t: 'alive' });
-  // The page is out of sight; make it behave as if it were in front, and
-  // never block on a dialog.
+  // The page is out of sight; make it behave as if it were in front.
   try {
     Object.defineProperty(Document.prototype, 'hidden', { get: function () { return false; }, configurable: true });
     Object.defineProperty(Document.prototype, 'visibilityState', { get: function () { return 'visible'; }, configurable: true });
   } catch (e) {}
-  window.alert = function () {};
-  window.confirm = function () { return true; };
-  window.prompt = function () { return null; };
+  var dialogs = [];
+  function dialog(type, message) {
+    var accept = !!((window.rbz && window.rbz.__out) || cfg).acceptDialogs;
+    dialogs.push({ type: type, message: String(message === undefined ? '' : message).slice(0, 1000), accepted: accept });
+    return accept;
+  }
+  window.alert = function (message) { dialog('alert', message); };
+  window.confirm = function (message) { return dialog('confirm', message); };
+  window.prompt = function (message, value) {
+    return dialog('prompt', message) ? (value === undefined ? '' : String(value)) : null;
+  };
   window.print = function () {};
 
   // Requests in flight, for wait_until "networkidle".
@@ -357,6 +376,7 @@ const DRIVER_SCRIPT: &str = r#"
     msg.status = status();
     if (out.html) msg.html = document.documentElement ? document.documentElement.outerHTML : '';
     if (out.text) msg.text = document.body ? document.body.innerText : '';
+    if (dialogs.length) msg.dialogs = dialogs.splice(0);
     return msg;
   }
   function failed(run, e, code) {
@@ -1305,6 +1325,16 @@ mod tests {
     }
 
     #[test]
+    fn parses_dialog_answers() {
+        let r = Request::from_json(&json!({"url": "https://a.b", "on_dialog": "accept"})).unwrap();
+        assert!(r.accept_dialogs);
+        assert!(r.driver_script(5000).contains("\"acceptDialogs\":true"));
+        assert!(r.output_flags().contains("acceptDialogs: true"));
+        let r = Request::from_json(&json!({"url": "https://a.b", "on_dialog": "dismiss"})).unwrap();
+        assert!(!r.accept_dialogs);
+    }
+
+    #[test]
     fn parses_kept_pages_and_options() {
         let r = Request::from_json(&json!({"url": "https://dpm.lol/", "keep": "dpm", "keep_ms": 120000, "block": ["image", "font"], "block_ads": false, "on_bot_check": "show", "request_id": "job-1"})).unwrap();
         assert_eq!(r.keep.as_deref(), Some("dpm"));
@@ -1312,6 +1342,7 @@ mod tests {
         assert!(r.rules.images && r.rules.fonts && !r.rules.media);
         assert_eq!(r.rules.ads, Some(false));
         assert!(r.show_bot_check);
+        assert!(!r.accept_dialogs);
         assert_eq!(r.request_id.as_deref(), Some("job-1"));
 
         let r = Request::from_json(&json!({"page": "dpm", "script": "1"})).unwrap();
@@ -1322,6 +1353,7 @@ mod tests {
         assert!(Request::from_json(&json!({"url": "https://a.b", "keep": "a b"})).is_err());
         assert!(Request::from_json(&json!({"url": "https://a.b", "block": ["script"]})).is_err());
         assert!(Request::from_json(&json!({"url": "https://a.b", "on_bot_check": "x"})).is_err());
+        assert!(Request::from_json(&json!({"url": "https://a.b", "on_dialog": "x"})).is_err());
     }
 
     #[test]
