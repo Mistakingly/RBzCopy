@@ -108,9 +108,6 @@ pub struct Request {
     /// Show the page in a window when it hits a bot check, so someone can
     /// pass it, instead of failing.
     pub show_bot_check: bool,
-    /// What `alert`, `confirm` and `prompt` answer: true accepts them
-    /// (`confirm` returns true, `prompt` its default text), false dismisses
-    /// them (`confirm` returns false, `prompt` null).
     pub accept_dialogs: bool,
     /// Resource kinds to refuse and whether to block ads.
     pub rules: RequestRules,
@@ -291,8 +288,6 @@ const DRIVER_SCRIPT: &str = r#"
     Object.defineProperty(Document.prototype, 'hidden', { get: function () { return false; }, configurable: true });
     Object.defineProperty(Document.prototype, 'visibilityState', { get: function () { return 'visible'; }, configurable: true });
   } catch (e) {}
-  // Dialogs never block: they are answered as the request's on_dialog says
-  // and listed in the answer's "dialogs".
   var dialogs = [];
   function dialog(type, message) {
     var accept = !!((window.rbz && window.rbz.__out) || cfg).acceptDialogs;

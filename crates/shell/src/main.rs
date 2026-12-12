@@ -165,10 +165,6 @@ fn use_data_dir() {
     rbz_engine::set_data_dir(dir);
 }
 
-/// `--lang et,en` (or RBZ_LANG): the languages pages are told the browser
-/// prefers, in order (`Accept-Language`, `navigator.languages`).
-/// `--user-agent STRING` (or RBZ_USER_AGENT): replaces the engine's user
-/// agent. Both default to the engine's own values.
 fn use_identity() {
     let from = |flag: &str, var: &str| {
         arg_value(flag)

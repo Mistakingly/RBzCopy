@@ -30,13 +30,8 @@ pub fn data_dir() -> Option<&'static std::path::Path> {
 
 static DATA_DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
 
-/// What pages are told about the browser: the languages it prefers (sent as
-/// `Accept-Language` and shown in `navigator.languages`) and, if set, the
-/// user agent string. Call [`set_identity`] once at start-up, before any
-/// webview exists; without it the engine's defaults apply.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Identity {
-    /// Language tags in order of preference, such as `["et", "en"]`.
     pub languages: Vec<String>,
     pub user_agent: Option<String>,
 }
@@ -45,7 +40,6 @@ pub fn set_identity(identity: Identity) {
     let _ = IDENTITY.set(identity);
 }
 
-/// The identity set with [`set_identity`], or the defaults.
 pub fn identity() -> &'static Identity {
     IDENTITY.get_or_init(Identity::default)
 }
