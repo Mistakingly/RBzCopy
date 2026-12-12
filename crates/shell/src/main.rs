@@ -345,6 +345,11 @@ fn config_dir() -> Option<std::path::PathBuf> {
 /// through XWayland when a Wayland session is detected.
 fn prefer_x11() {
     #[cfg(target_os = "linux")]
+    if std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none() {
+        // SAFETY: called at the very start of `main`, before any other thread exists.
+        unsafe { std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1") }; // needs a GPU; crashes the window under Xvfb
+    }
+    #[cfg(target_os = "linux")]
     if std::env::var_os("WAYLAND_DISPLAY").is_some() {
         // SAFETY: called at the very start of `main`, before any other thread exists.
         unsafe {

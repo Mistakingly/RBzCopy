@@ -491,7 +491,7 @@ sudo apt-get install xvfb libwebkit2gtk-4.1-0 libxkbcommon-x11-0
 xvfb-run -a ./rbz --headless --data-dir ./rbz-data --api-port 0
 ```
 
-Without a display, RBz exits with code 1 and the `no_display` error line instead of starting.
+Without a display, RBz exits with code 1 and the `no_display` error line instead of starting. RBz turns off WebKitGTK's DMA-BUF renderer, which needs a GPU and crashes the window under Xvfb; set `WEBKIT_DISABLE_DMABUF_RENDERER=0` to keep it.
 
 On Linux the engine tells sites it prefers only `en-US` and uses WebKitGTK's own user agent, which names an old Safari version. Use `--lang` (for example `--lang et,en`) to send the languages your users would.
 
