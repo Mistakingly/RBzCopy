@@ -123,6 +123,7 @@ Give either `url` (open a page) or `page` (use a kept page), not both.
 | `block` | list | `[]` | Kinds of resources the page may not load: any of `"image"`, `"media"`, `"font"`, `"stylesheet"`. Pages load faster and use less memory. Scripts and fetches are never blocked (bot checks need them). Windows only; elsewhere it is ignored. |
 | `block_ads` | bool | the setting | Block ads and trackers in this page, whatever Settings › "Block ads and trackers" says. Leave it out to follow the setting. Windows only. |
 | `on_bot_check` | string | `"fail"` | `"show"`: when the page hits a bot check, show it in a window so someone at the PC can pass it, and keep waiting (up to `timeout_ms`). See [bot checks](#cloudflare-and-other-bot-checks). |
+| `on_dialog` | string | `"dismiss"` | How `alert`, `confirm` and `prompt` are answered. `"dismiss"`: `confirm` returns false and `prompt` returns null. `"accept"`: `confirm` returns true and `prompt` returns its default text. Either way the page never waits, and the answer lists them in `dialogs`. |
 
 The `timeout_ms` clock starts when RBz gets the request, so time spent waiting for a free page counts too. A request that can't get a page before its timeout ends with `code: "busy"`.
 
@@ -155,6 +156,7 @@ Always JSON:
 | `title` | The page's title. |
 | `status` | The HTTP status of the page's main document (200, 404, 500…), so you can tell a missing page from an empty one. A 404 page still loads and runs your script, so check it yourself. `null` when the engine doesn't say (a few cached or local pages). In a kept page, the status of its last load. |
 | `html`, `text` | Only when you asked for them. Also sent when `ok` is false, which helps you see what the page showed. |
+| `dialogs` | Only when the page showed any since the last answer: a list of `{"type": "alert" \| "confirm" \| "prompt", "message": "…", "accepted": true \| false}`, oldest first. |
 | `elapsed_ms` | How long the whole request took. |
 
 HTTP status codes:
@@ -213,7 +215,7 @@ So usually it is best to pick out exactly what you need in the script and return
 
 **Finding the right selectors.** Open the site in Chrome or Edge, right-click the number you want › **Inspect**, and look at the element's tag and classes. Prefer stable things like `id`, `data-*` attributes or table structure over long generated class names (`css-1x2y3z`), which change whenever the site is rebuilt.
 
-**Dialogs and pop-ups** can't get in the way: `alert`, `confirm` and `prompt` do nothing in API pages, and links that open new windows are ignored. The page also believes it is visible on screen, so sites that pause when hidden keep working.
+**Dialogs and pop-ups** can't get in the way: `alert`, `confirm` and `prompt` never wait in API pages. They are answered as `on_dialog` says (dismissed unless you send `"accept"`) and listed in the answer's `dialogs`. Links that open new windows are ignored. The page also believes it is visible on screen, so sites that pause when hidden keep working.
 
 ## Waiting for the page
 
