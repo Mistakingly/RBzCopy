@@ -288,9 +288,20 @@ fn main() -> iced::Result {
     use_data_dir();
     watch_parent();
     prefer_x11();
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("DISPLAY").is_none_or(|d| d.is_empty()) {
+        fail_startup(
+            "no_display",
+            "no X display: RBz needs one even with --headless; run it under Xvfb (xvfb-run -a rbz --headless) or set DISPLAY",
+            1,
+        );
+    }
     if let Err(err) = rbz_engine::init_platform() {
-        eprintln!("rbz: could not initialise the platform toolkit: {err}");
-        std::process::exit(1);
+        fail_startup(
+            "platform",
+            &format!("could not initialise the platform toolkit: {err}"),
+            1,
+        );
     }
     rbz_engine::blocker::start_loading();
 

@@ -457,6 +457,8 @@ Wait for it, take `port` from it, then send requests. (`GET /health` also says `
 | Exit code | Line | Meaning |
 | --- | --- | --- |
 | 2 | `{"event":"error","code":"port_in_use","error":"…"}` | The port is taken. Only happens with a fixed `--api-port`. |
+| 1 | `{"event":"error","code":"no_display","error":"…"}` | Linux only: there is no X display. Run it under Xvfb (see [Linux](#linux)). |
+| 1 | `{"event":"error","code":"platform","error":"…"}` | The window toolkit or web engine could not start. |
 | 1 | `{"event":"error","code":"data_dir","error":"…"}` | The data folder couldn't be made. |
 
 Everything else RBz logs goes to stderr. Read (or discard) stdout and stderr so the pipes never fill up.
@@ -488,6 +490,8 @@ RBz also runs on Linux (WebKitGTK), but it needs an X11 display even with `--hea
 sudo apt-get install xvfb libwebkit2gtk-4.1-0 libxkbcommon-x11-0
 xvfb-run -a ./rbz --headless --data-dir ./rbz-data --api-port 0
 ```
+
+Without a display, RBz exits with code 1 and the `no_display` error line instead of starting.
 
 On Linux the engine tells sites it prefers only `en-US` and uses WebKitGTK's own user agent, which names an old Safari version. Use `--lang` (for example `--lang et,en`) to send the languages your users would.
 
