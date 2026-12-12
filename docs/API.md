@@ -60,6 +60,8 @@ Other start options:
 | `--data-dir PATH` | `RBZ_DATA_DIR` | Keep everything (settings, token, history, cookies and the browser profile, the ad-block list cache) in this folder instead of `%APPDATA%\RBz` and `%LOCALAPPDATA%\RBz`. The folder is made if needed. |
 | `--max-pages N` | `RBZ_MAX_PAGES` | Pages open at once (1 to 16, default 4). |
 | `--parent-pid PID` | | Quit when that process ends. |
+| `--lang LIST` | `RBZ_LANG` | The languages pages are told the browser prefers, in order, such as `et,en`. Sent as `Accept-Language` and shown in `navigator.languages`. Without it, the engine's default applies (on Linux, only `en-US`). On Windows only the first language is used, and WebKitGTK shows only the first in `navigator.languages`. |
+| `--user-agent TEXT` | `RBZ_USER_AGENT` | Replaces the engine's user agent string for every page. |
 | | `RBZ_API_TOKEN` | Use this token instead of the one in `api-token.txt`. |
 
 Options take `--name value` or `--name=value`.
@@ -484,6 +486,8 @@ RBz also runs on Linux (WebKitGTK), but it needs an X11 display even with `--hea
 sudo apt-get install xvfb libwebkit2gtk-4.1-0 libxkbcommon-x11-0
 xvfb-run -a ./rbz --headless --data-dir ./rbz-data --api-port 0
 ```
+
+On Linux the engine tells sites it prefers only `en-US` and uses WebKitGTK's own user agent, which names an old Safari version. Use `--lang` (for example `--lang et,en`) to send the languages your users would.
 
 Differences from Windows: `block` and `block_ads` are ignored, `on_bot_check: "show"` can't show a window from a headless RBz, and there are no release builds for Linux yet. Everything else (kept pages, codes, `status`, the ready line) works the same.
 

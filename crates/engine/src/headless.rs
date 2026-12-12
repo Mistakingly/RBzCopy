@@ -85,6 +85,8 @@ impl HeadlessPage {
                     .build_as_child(parent)
             })
             .map_err(|e| e.to_string())?;
+        #[cfg(target_os = "linux")]
+        crate::wry_backend::apply_languages(&view);
 
         #[cfg(windows)]
         {

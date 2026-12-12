@@ -165,6 +165,32 @@ fn use_data_dir() {
     rbz_engine::set_data_dir(dir);
 }
 
+/// `--lang et,en` (or RBZ_LANG): the languages pages are told the browser
+/// prefers, in order (`Accept-Language`, `navigator.languages`).
+/// `--user-agent STRING` (or RBZ_USER_AGENT): replaces the engine's user
+/// agent. Both default to the engine's own values.
+fn use_identity() {
+    let from = |flag: &str, var: &str| {
+        arg_value(flag)
+            .or_else(|| std::env::var(var).ok())
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    };
+    let languages: Vec<String> = from("--lang", "RBZ_LANG")
+        .map(|v| {
+            v.split([',', ':', ' '])
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .map(String::from)
+                .collect()
+        })
+        .unwrap_or_default();
+    rbz_engine::set_identity(rbz_engine::Identity {
+        languages,
+        user_agent: from("--user-agent", "RBZ_USER_AGENT"),
+    });
+}
+
 /// `--parent-pid PID`: quit when that process ends, so a program that runs
 /// RBz in the background doesn't leave it behind if it crashes.
 fn watch_parent() {
@@ -258,6 +284,7 @@ fn engine_events() -> impl Stream<Item = Message> {
 }
 
 fn main() -> iced::Result {
+    use_identity();
     use_data_dir();
     watch_parent();
     prefer_x11();
