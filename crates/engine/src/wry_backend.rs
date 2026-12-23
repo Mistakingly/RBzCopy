@@ -239,6 +239,10 @@ impl WryEngine {
 
 /// WebView2 startup flags. They apply to the shared browser processes, so
 /// every tab gets the same ones.
+///
+/// Site isolation stays on: a site that breaks into its page process must not
+/// reach the cookies and pages of other sites. It costs about 80 MB with six
+/// tabs open.
 #[cfg(windows)]
 const BROWSER_ARGS: &str = concat!(
     // No mini menu, like wry's default. wry also turns off SmartScreen, which
@@ -255,27 +259,6 @@ const BROWSER_ARGS: &str = concat!(
     " --force_high_performance_gpu",
 );
 
-/// Fewer processes and less memory: iframes from other sites (ads, embeds,
-/// sign-in widgets) run inside the page's own process instead of one process
-/// each, and at most a few page processes run at once; more tabs share them.
-/// The cost is that sites are less well separated from each other.
-#[cfg(windows)]
-const SHARED_SITES_ARGS: &str = " --disable-site-isolation-trials --renderer-process-limit=4";
-
-/// The startup flags to use. RBZ_SITE_ISOLATION=1 keeps every site in a
-/// process of its own, to measure what that costs in memory.
-#[cfg(windows)]
-fn browser_args() -> String {
-    if std::env::var("RBZ_SITE_ISOLATION").is_ok_and(|v| v == "1") {
-        return BROWSER_ARGS.to_string();
-    }
-    let args = BROWSER_ARGS.replace(
-        "--disable-features=",
-        "--disable-features=IsolateOrigins,site-per-process,",
-    );
-    format!("{args}{SHARED_SITES_ARGS}")
-}
-
 pub(crate) trait BrowserTuning {
     fn with_browser_tuning(self) -> Self;
 }
@@ -287,9 +270,9 @@ impl BrowserTuning for WebViewBuilder<'_> {
         let identity = crate::identity();
         let builder = match identity.languages.first() {
             Some(lang) => {
-                self.with_additional_browser_args(format!("{} --lang={lang}", browser_args())) // WebView2 takes one locale
+                self.with_additional_browser_args(format!("{BROWSER_ARGS} --lang={lang}")) // WebView2 takes one locale
             }
-            None => self.with_additional_browser_args(browser_args()),
+            None => self.with_additional_browser_args(BROWSER_ARGS),
         };
         with_user_agent(builder)
     }

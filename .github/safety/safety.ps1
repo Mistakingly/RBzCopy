@@ -59,6 +59,7 @@ try {
   Check "a page can't show another site's address" ((Log) -notmatch 'UrlChanged\("https://')
   $flags = (Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe'" | ForEach-Object CommandLine) -join "`n"
   Check "SmartScreen is not turned off" ($flags -and $flags -notmatch "msSmartScreenProtection")
+  Check "sites are kept in separate processes" ($flags -notmatch "disable-site-isolation-trials|site-per-process|renderer-process-limit")
 
   $p.Refresh(); $null = [Win]::MoveWindow($p.MainWindowHandle, 20, 20, 960, 680, $true); Start-Sleep 1
   Click 600 350
