@@ -2,14 +2,15 @@
 //! WebView2 when a tab is in the background so it can trim its memory.
 
 use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::rc::Rc;
 use webview2_com::Microsoft::Web::WebView2::Win32::*;
 
 use webview2_com::{
     CapturePreviewCompletedHandler, FrameChildFrameCreatedEventHandler, FrameCreatedEventHandler,
     FrameNavigationStartingEventHandler, NavigationCompletedEventHandler,
-    NavigationStartingEventHandler, SourceChangedEventHandler, TrySuspendCompletedHandler,
-    WebResourceRequestedEventHandler, take_pwstr,
+    NavigationStartingEventHandler, NewWindowRequestedEventHandler, SourceChangedEventHandler,
+    TrySuspendCompletedHandler, WebResourceRequestedEventHandler, take_pwstr,
 };
 use windows::Win32::Foundation::HGLOBAL;
 use windows::Win32::System::Com::StructuredStorage::CreateStreamOnHGlobal;
@@ -370,6 +371,31 @@ fn read_stream(stream: &IStream) -> windows::core::Result<Vec<u8>> {
         bytes.truncate(read as usize);
         Ok(bytes)
     }
+}
+
+/// Whether each new window `view` asks for came from a click or key press,
+/// oldest first. wry decides about a new window a moment after WebView2 asks
+/// and doesn't pass this on; it asks in the same order, so its handler takes
+/// the front entry each time.
+pub fn watch_new_windows(
+    view: &WebView,
+    clicked: Rc<RefCell<VecDeque<bool>>>,
+) -> windows::core::Result<()> {
+    let handler = NewWindowRequestedEventHandler::create(Box::new(move |_, args| {
+        let mut user = windows::core::BOOL::default();
+        if let Some(args) = args {
+            let _ = unsafe { args.IsUserInitiated(&mut user) };
+        }
+        clicked.borrow_mut().push_back(user.as_bool());
+        Ok(())
+    }));
+    let mut token = 0i64;
+    unsafe { view.webview().add_NewWindowRequested(&handler, &mut token) }
+}
+
+/// Stops loading the page.
+pub fn stop(view: &WebView) {
+    let _ = unsafe { view.webview().Stop() };
 }
 
 /// Raises `view` above the other webviews in the same window.

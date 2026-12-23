@@ -230,6 +230,23 @@ jobs:
           $saved
           if ($left -or -not ($saved -match "ci@example.com")) { exit 1 }
 
+  windows-safety:
+    # Hostile pages, pop-ups, Stop and starting RBz twice.
+    needs: windows-exe
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: rbz-windows-x64
+      - shell: pwsh
+        run: ./.github/safety/safety.ps1 -Exe ./rbz.exe
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows-safety
+          path: safety/
+
   windows-smoke:
     # Launches the browser on a Windows runner and screenshots it, to catch
     # problems that only show up when the window is actually on screen.

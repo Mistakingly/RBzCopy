@@ -76,9 +76,71 @@ fn encode_query(input: &str) -> String {
     out
 }
 
+/// Whether a page at `sender` may report `reported` as its new address after
+/// changing it without a page load. Any script on a page can send such a
+/// report, so it only counts within the page's own site (scheme, host and
+/// port), the same limit browsers put on `history.pushState`. Otherwise a
+/// page could show another site's address in the address bar.
+pub(crate) fn may_report_url(sender: &str, reported: &str) -> bool {
+    // Browsers percent-encode everything else in `location.href`.
+    reported.bytes().all(|b| b.is_ascii_graphic())
+        && web_origin(reported).is_some_and(|origin| web_origin(sender) == Some(origin))
+}
+
+/// The scheme and host (with port) of a web address, in lower case. `None`
+/// for other addresses, and for ones that hold a user name, which can be
+/// made to look like a host.
+fn web_origin(url: &str) -> Option<(String, String)> {
+    let (scheme, rest) = url.split_once("://")?;
+    let scheme = scheme.to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return None;
+    }
+    let host = rest.split(['/', '\\', '?', '#']).next()?;
+    if host.is_empty() || host.contains('@') {
+        return None;
+    }
+    Some((scheme, host.to_ascii_lowercase()))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::normalize_input;
+    use super::{may_report_url, normalize_input};
+
+    #[test]
+    fn pages_report_addresses_on_their_own_site() {
+        for (sender, reported) in [
+            ("https://x.com/home", "https://x.com/user/status/1"),
+            ("https://X.com", "https://x.com/?a=b#c"),
+            ("http://127.0.0.1:8765/", "http://127.0.0.1:8765/two"),
+        ] {
+            assert!(may_report_url(sender, reported), "{sender} {reported}");
+        }
+    }
+
+    #[test]
+    fn pages_cannot_report_other_addresses() {
+        let sender = "https://evil.example/page";
+        for reported in [
+            "https://accounts.google.com/signin",
+            "http://evil.example/",
+            "https://evil.example:8443/",
+            "https://evil.example.google.com/",
+            "https://accounts.google.com\\@evil.example/",
+            "https://accounts.google.com@evil.example/",
+            "https://evil.example@accounts.google.com/",
+            "https://evil.example/a b",
+            "https://evil.example/%a\u{e9}",
+            "https://evil.example/\u{202e}moc",
+            "file:///C:/secret.txt",
+            "about:blank",
+            "",
+        ] {
+            assert!(!may_report_url(sender, reported), "{reported}");
+        }
+        assert!(!may_report_url("about:blank", "about:blank"));
+        assert!(!may_report_url("", "https://evil.example/"));
+    }
 
     #[test]
     fn keeps_urls_with_scheme() {

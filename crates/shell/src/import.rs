@@ -190,7 +190,9 @@ impl Browser {
             Msg::Restart => {
                 self.save_session();
                 if let Ok(exe) = std::env::current_exe() {
-                    let _ = std::process::Command::new(exe).spawn();
+                    let _ = std::process::Command::new(exe)
+                        .arg(crate::instance::RESTART_ARG)
+                        .spawn();
                 }
                 if let Some(id) = self.window {
                     return iced::window::close(id);
