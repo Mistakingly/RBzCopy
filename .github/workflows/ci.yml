@@ -230,6 +230,64 @@ jobs:
           $saved
           if ($left -or -not ($saved -match "ci@example.com")) { exit 1 }
 
+  windows-safety:
+    # Hostile pages, pop-ups, Stop and starting RBz twice.
+    needs: windows-exe
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: rbz-windows-x64
+      - shell: pwsh
+        run: ./.github/safety/safety.ps1 -Exe ./rbz.exe
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows-safety
+          path: safety/
+
+  windows-site-isolation:
+    # Memory with sites sharing processes (the default) and with one process
+    # per site. Only when CI is started by hand.
+    if: github.event_name == 'workflow_dispatch'
+    needs: windows-exe
+    runs-on: windows-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: rbz-windows-x64
+      - shell: pwsh
+        run: |
+          Add-Type -AssemblyName System.Windows.Forms
+          $tabs = @("https://www.google.com/", "https://en.wikipedia.org/wiki/Rust_(programming_language)",
+                    "https://github.com/rust-lang/rust", "https://www.reddit.com/r/rust/",
+                    "https://news.ycombinator.com/", "https://www.bbc.com/news")
+          $root = $env:RUNNER_TEMP
+          foreach ($run in 1..3) { foreach ($mode in @("0", "1")) {
+            # A fresh profile each time, so no run starts with a warm cache.
+            $env:APPDATA = "$root/m$run-$mode/r"; $env:LOCALAPPDATA = "$root/m$run-$mode/l"
+            New-Item -ItemType Directory -Force "$env:APPDATA/RBz", $env:LOCALAPPDATA | Out-Null
+            $lines = $tabs | ForEach-Object { "$(if ($_ -eq $tabs[0]) { 'a' })`t$_`tTab" }
+            $lines -join "`n" | Out-File -Encoding utf8NoBOM "$env:APPDATA/RBz/session.tsv"
+            $env:RBZ_SITE_ISOLATION = $mode
+            $p = Start-Process ./rbz.exe -PassThru
+            Start-Sleep 12
+            $shell = New-Object -ComObject WScript.Shell
+            for ($i = 2; $i -le $tabs.Count; $i++) {
+              $null = $shell.AppActivate($p.Id); Start-Sleep 1
+              [System.Windows.Forms.SendKeys]::SendWait("^$i"); Start-Sleep 6
+            }
+            Start-Sleep 10
+            $procs = @(Get-Process msedgewebview2 -ErrorAction SilentlyContinue)
+            $ws = [math]::Round(($procs | Measure-Object WorkingSet64 -Sum).Sum / 1MB)
+            $priv = [math]::Round(($procs | Measure-Object PrivateMemorySize64 -Sum).Sum / 1MB)
+            "ISOLATION=$mode run $run : $($procs.Count) processes, working set $ws MB, private $priv MB"
+            Stop-Process $p -Force
+            Get-Process msedgewebview2 -ErrorAction SilentlyContinue | Stop-Process -Force
+            Start-Sleep 3
+          } }
+
   windows-smoke:
     # Launches the browser on a Windows runner and screenshots it, to catch
     # problems that only show up when the window is actually on screen.

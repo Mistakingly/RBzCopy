@@ -106,6 +106,8 @@ pub trait Engine {
     fn back(&self);
     fn forward(&self);
     fn reload(&self);
+    /// Stops loading the page, keeping what has arrived so far.
+    fn stop(&self);
     /// Gives keyboard focus to the page.
     fn focus(&self);
     /// Takes keyboard focus away from the page, back to the browser chrome.

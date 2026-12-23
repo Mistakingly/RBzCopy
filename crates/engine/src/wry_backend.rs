@@ -1,4 +1,5 @@
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::rc::Rc;
 
@@ -164,6 +165,9 @@ impl WryEngine {
         let title_tx = Rc::clone(&tx);
         let window_tx = Rc::clone(&tx);
         let ipc_tx = Rc::clone(&tx);
+        // Filled by `windows::watch_new_windows`; stays empty elsewhere.
+        let clicked = Rc::new(RefCell::new(VecDeque::new()));
+        let window_clicked = Rc::clone(&clicked);
 
         let view = CONTEXT
             .with_borrow_mut(|context| {
@@ -189,10 +193,22 @@ impl WryEngine {
                         } else if let Some(count) = body.strip_prefix("rbz-find:") {
                             ipc_tx(EngineEvent::FindResult(count.parse().unwrap_or(0)));
                         } else if let Some(url) = body.strip_prefix("rbz-url:") {
-                            ipc_tx(EngineEvent::UrlChanged(url.to_string()));
+                            // Any script on the page can send this.
+                            if crate::url::may_report_url(&request.uri().to_string(), url) {
+                                ipc_tx(EngineEvent::UrlChanged(url.to_string()));
+                            }
                         }
                     })
-                    .with_new_window_req_handler(move |url, _features| {
+                    .with_new_window_req_handler(move |url, features| {
+                        // A pop-up someone clicked for, such as "Sign in with
+                        // Google", gets a small window of its own that stays
+                        // connected to this page, which waits for its answer.
+                        // Everything else opens as a tab. Windows only: wry's
+                        // own pop-up windows need a GTK app on Linux.
+                        let clicked = window_clicked.borrow_mut().pop_front().unwrap_or(false);
+                        if cfg!(windows) && clicked && features.size.is_some() {
+                            return NewWindowResponse::Allow;
+                        }
                         window_tx(EngineEvent::NewWindowRequested(url));
                         NewWindowResponse::Deny
                     })
@@ -208,7 +224,14 @@ impl WryEngine {
             eprintln!("rbz: ad blocking unavailable: {err}");
         }
         #[cfg(windows)]
-        crate::windows::enable_password_saving(&view);
+        {
+            crate::windows::enable_password_saving(&view);
+            if let Err(err) = crate::windows::watch_new_windows(&view, clicked) {
+                eprintln!("rbz: pop-up windows unavailable: {err}");
+            }
+        }
+        #[cfg(not(windows))]
+        drop(clicked);
 
         Ok(Self { view, events })
     }
@@ -218,23 +241,40 @@ impl WryEngine {
 /// every tab gets the same ones.
 #[cfg(windows)]
 const BROWSER_ARGS: &str = concat!(
-    // wry's defaults: no mini menu, no SmartScreen lookups.
-    "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,",
+    // No mini menu, like wry's default. wry also turns off SmartScreen, which
+    // warns about phishing and malware sites; RBz leaves it on.
+    "--disable-features=msWebOOUI,msPdfOOUI,",
     // Don't keep whole previous pages alive in memory for the Back button.
     "BackForwardCache,",
-    // Fewer processes and less memory: iframes from other sites (ads,
-    // embeds, sign-in widgets) run inside the page's own process instead of
-    // one process each, and no spare process is started ahead of time.
-    "IsolateOrigins,site-per-process,SpareRendererForSitePerProcess",
-    " --disable-site-isolation-trials",
-    // Tabs on the same site share one process, and at most a few page
-    // processes run at once; more tabs share them.
+    // No spare process started ahead of time.
+    "SpareRendererForSitePerProcess",
+    // Tabs on the same site share one process.
     " --process-per-site",
-    " --renderer-process-limit=4",
     // Render on the fast graphics card on PCs that have two, for smooth
     // scrolling and video.
     " --force_high_performance_gpu",
 );
+
+/// Fewer processes and less memory: iframes from other sites (ads, embeds,
+/// sign-in widgets) run inside the page's own process instead of one process
+/// each, and at most a few page processes run at once; more tabs share them.
+/// The cost is that sites are less well separated from each other.
+#[cfg(windows)]
+const SHARED_SITES_ARGS: &str = " --disable-site-isolation-trials --renderer-process-limit=4";
+
+/// The startup flags to use. RBZ_SITE_ISOLATION=1 keeps every site in a
+/// process of its own, to measure what that costs in memory.
+#[cfg(windows)]
+fn browser_args() -> String {
+    if std::env::var("RBZ_SITE_ISOLATION").is_ok_and(|v| v == "1") {
+        return BROWSER_ARGS.to_string();
+    }
+    let args = BROWSER_ARGS.replace(
+        "--disable-features=",
+        "--disable-features=IsolateOrigins,site-per-process,",
+    );
+    format!("{args}{SHARED_SITES_ARGS}")
+}
 
 pub(crate) trait BrowserTuning {
     fn with_browser_tuning(self) -> Self;
@@ -247,9 +287,9 @@ impl BrowserTuning for WebViewBuilder<'_> {
         let identity = crate::identity();
         let builder = match identity.languages.first() {
             Some(lang) => {
-                self.with_additional_browser_args(format!("{BROWSER_ARGS} --lang={lang}")) // WebView2 takes one locale
+                self.with_additional_browser_args(format!("{} --lang={lang}", browser_args())) // WebView2 takes one locale
             }
-            None => self.with_additional_browser_args(BROWSER_ARGS),
+            None => self.with_additional_browser_args(browser_args()),
         };
         with_user_agent(builder)
     }
@@ -367,6 +407,19 @@ impl Engine for WryEngine {
 
     fn reload(&self) {
         let _ = self.view.reload();
+    }
+
+    fn stop(&self) {
+        #[cfg(windows)]
+        crate::windows::stop(&self.view);
+        #[cfg(target_os = "linux")]
+        {
+            use webkit2gtk::WebViewExt;
+            use wry::WebViewExtUnix;
+            self.view.webview().stop_loading();
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
+        let _ = self.view.evaluate_script("window.stop()");
     }
 
     fn focus(&self) {

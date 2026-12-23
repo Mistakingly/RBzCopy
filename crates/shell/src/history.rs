@@ -225,6 +225,12 @@ pub fn search_terms(url: &str) -> Option<String> {
     (!terms.trim().is_empty()).then_some(terms)
 }
 
+/// The byte that two hex digits stand for.
+fn hex_byte(digits: &[u8]) -> Option<u8> {
+    let digit = |b: u8| char::from(b).to_digit(16);
+    u8::try_from(digit(digits[0])? * 16 + digit(digits[1])?).ok()
+}
+
 fn decode_query(value: &str) -> String {
     let bytes = value.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -232,13 +238,11 @@ fn decode_query(value: &str) -> String {
     while i < bytes.len() {
         match bytes[i] {
             b'+' => out.push(b' '),
-            b'%' if i + 2 < bytes.len() => match u8::from_str_radix(&value[i + 1..i + 3], 16) {
-                Ok(byte) => {
-                    out.push(byte);
-                    i += 2;
-                }
-                Err(_) => out.push(b'%'),
-            },
+            // By bytes: the two after the % may be half of a letter.
+            b'%' if let Some(byte) = bytes.get(i + 1..i + 3).and_then(hex_byte) => {
+                out.push(byte);
+                i += 2;
+            }
             byte => out.push(byte),
         }
         i += 1;
@@ -497,5 +501,17 @@ mod tests {
         let entries = parse(&log);
         assert_eq!(entries.len(), MAX_ENTRIES);
         assert_eq!(entries[0].time, 10);
+    }
+
+    #[test]
+    fn odd_searches_do_not_crash() {
+        let terms = |q: &str| search_terms(&format!("https://www.google.com/search?q={q}"));
+        assert_eq!(terms("%a\u{e9}").as_deref(), Some("%a\u{e9}"));
+        assert_eq!(terms("%\u{1f600}").as_deref(), Some("%\u{1f600}"));
+        assert_eq!(terms("%+1").as_deref(), Some("% 1"));
+        assert_eq!(terms("100%").as_deref(), Some("100%"));
+        assert_eq!(terms("%4").as_deref(), Some("%4"));
+        assert_eq!(terms("a%41").as_deref(), Some("aA"));
+        assert_eq!(terms("caf%C3%A9").as_deref(), Some("caf\u{e9}"));
     }
 }
